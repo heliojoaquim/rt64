@@ -2072,8 +2072,42 @@ namespace RT64 {
         }
 
         if (compatibleSurfaceFormats.empty()) {
+#if defined(__ORBIS__)
+            // The Orbis WSI (RADV on Liverpool) advertises R8G8B8A8_UNORM/SRGB and
+            // not the B8G8R8A8_UNORM a desktop swap chain asks for, so the exact
+            // name never matches. Returning here used to leave pickedSurfaceFormat
+            // zeroed, and resize() then handed vkCreateSwapchainKHR
+            // VK_FORMAT_UNDEFINED: a swap chain that presents nothing (Gate C-diag
+            // round 2: createInfo with format=0 stays black on TV, format=37
+            // paints). Fall back to the closest 8-bit RGBA format and keep
+            // this->format in sync, because the swap chain textures' desc.format is
+            // what the framebuffer's render pass is built from.
+            for (uint32_t i = 0; (i < surfaceFormatCount) && (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED); i++) {
+                switch (surfaceFormats[i].format) {
+                case VK_FORMAT_R8G8B8A8_UNORM:
+                    pickedSurfaceFormat = surfaceFormats[i];
+                    this->format = RenderFormat::R8G8B8A8_UNORM;
+                    break;
+                case VK_FORMAT_B8G8R8A8_UNORM:
+                    pickedSurfaceFormat = surfaceFormats[i];
+                    this->format = RenderFormat::B8G8R8A8_UNORM;
+                    break;
+                default:
+                    break;
+                }
+            }
+
+            if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
+                fprintf(stderr, "No compatible surface formats were found (Orbis fallback exhausted).\n");
+                return;
+            }
+
+            fprintf(stderr, "Orbis: requested swap chain format 0x%X not offered; using surface format %d.\n",
+                unsigned(requestedFormat), int(pickedSurfaceFormat.format));
+#else
             fprintf(stderr, "No compatible surface formats were found.\n");
             return;
+#endif
         }
 
         // Pick the preferred color space, if not available, pick whatever first shows up on the list.
@@ -2181,6 +2215,16 @@ namespace RT64 {
         if ((width == 0) || (height == 0)) {
             return false;
         }
+
+#if defined(__ORBIS__)
+        // Never hand the driver VK_FORMAT_UNDEFINED: on this WSI it yields a swap
+        // chain that is created but presents nothing (Gate C-diag round 2). Refuse
+        // loudly instead of producing a black screen nobody can explain.
+        if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
+            fprintf(stderr, "Swap chain has no surface format; refusing to create it.\n");
+            return false;
+        }
+#endif
 
         // Destroy any image view references to the current swap chain.
         releaseImageViews();
