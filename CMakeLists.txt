@@ -17,6 +17,22 @@ endif()
 
 option(RT64_SDL_WINDOW_VULKAN "Build RT64 to expect an SDL Window outside of Windows" OFF)
 
+# PS4 (Orbis) build: there is no SDL, no X11 and no native file dialog on the
+# console. The Vulkan backend is built with a VK_EXT_headless_surface swap chain
+# instead (the path ps4_test/ps4_vulkan_triangle proved on hardware in Phase
+# 5.3C) and the window/filedialog singletons become no-ops. Everything else in
+# this file is unchanged for the desktop targets.
+#
+# The platform macros themselves (__ORBIS__, __PS4__, PS4, ORBIS) come from the
+# toolchain file (ps4_test/ps4-rt64-toolchain.cmake); this option only decides
+# which sources and dependencies are built.
+option(RT64_ORBIS_WINDOW_VULKAN "Build RT64 for PS4 (Orbis) with a headless Vulkan surface instead of SDL" OFF)
+
+# Tool used to turn generated .spv blobs into C arrays during the build. On a
+# desktop build it is the file_to_c target itself; under RT64_ORBIS_WINDOW_VULKAN
+# it must be a HOST executable, because a PS4 ELF cannot run on the build machine.
+set(RT64_FILE_TO_C "file_to_c")
+
 if (NOT ${RT64_STATIC})
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -70,10 +86,45 @@ set(ZSTD_LEGACY_SUPPORT OFF)
 set(ZSTD_BUILD_STATIC ON)
 set(ZSTD_BUILD_SHARED OFF)
 
-add_subdirectory(src/tools/file_to_c)
-add_subdirectory(src/contrib/re-spirv)
-add_subdirectory(src/contrib/nativefiledialog-extended)
+if (RT64_ORBIS_WINDOW_VULKAN)
+    # EXCLUDE_FROM_ALL: the CLI is a host tool and cannot link as a PS4 executable
+    # in this SDK (libc++'s __cxa_thread_atexit_impl is absent from OpenOrbis musl).
+    # The re-spirv library itself is still built because rt64 links it.
+    add_subdirectory(src/contrib/re-spirv EXCLUDE_FROM_ALL)
+else()
+    add_subdirectory(src/contrib/re-spirv)
+endif()
+if (RT64_ORBIS_WINDOW_VULKAN)
+    # zstd's dictionary builder calls glibc's qsort_r, which this libc does not
+    # declare, and the CLI is another host tool that cannot link here. RT64 only
+    # needs the decompression (zip loading) and compression modules.
+    set(ZSTD_BUILD_DICTBUILDER OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+endif()
 add_subdirectory(src/contrib/zstd/build/cmake)
+
+if (RT64_ORBIS_WINDOW_VULKAN)
+    # A cross-built executable cannot be executed on the build host, and the
+    # shader pipeline runs file_to_c mid-build. Build it with the host compiler.
+    find_program(RT64_HOST_CXX NAMES c++ g++ clang++ REQUIRED)
+    set(RT64_FILE_TO_C "${CMAKE_BINARY_DIR}/host-tools/file_to_c${CMAKE_HOST_EXECUTABLE_SUFFIX}")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/host-tools")
+    execute_process(
+        COMMAND "${RT64_HOST_CXX}" -O2 -std=c++17
+                -o "${RT64_FILE_TO_C}" "${PROJECT_SOURCE_DIR}/src/tools/file_to_c/file_to_c.cpp"
+        RESULT_VARIABLE RT64_HOST_FILE_TO_C_RESULT
+        OUTPUT_VARIABLE RT64_HOST_FILE_TO_C_OUT
+        ERROR_VARIABLE RT64_HOST_FILE_TO_C_OUT)
+    if (NOT RT64_HOST_FILE_TO_C_RESULT EQUAL 0 OR NOT EXISTS "${RT64_FILE_TO_C}")
+        message(FATAL_ERROR "Failed to build the host file_to_c tool:\n${RT64_HOST_FILE_TO_C_OUT}")
+    endif()
+    message(STATUS "RT64 Orbis: host file_to_c at ${RT64_FILE_TO_C}")
+else()
+    add_subdirectory(src/tools/file_to_c)
+    # nativefiledialog-extended has no Orbis backend; FileDialog becomes a no-op
+    # stub in src/gui/rt64_file_dialog.cpp under __ORBIS__.
+    add_subdirectory(src/contrib/nativefiledialog-extended)
+endif()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     # Use /W4 for clang-cl, as -Wall maps to MSVC's /Wall which in turn maps to clang's -Weverything
@@ -112,8 +163,8 @@ function(build_shader_spirv_impl TARGETOBJ FILENAME TARGET_NAME OUTNAME)
         COMMAND ${DXC} ${DXC_SPV_OPTS} ${ARGN} ${FILENAME} /Fo ${OUTNAME}.spv
         DEPENDS ${FILENAME})
     add_custom_command(OUTPUT ${OUTNAME}.spirv.c
-        COMMAND file_to_c ${OUTNAME}.spv ${TARGET_NAME}BlobSPIRV ${OUTNAME}.spirv.c ${OUTNAME}.spirv.h
-        DEPENDS ${OUTNAME}.spv file_to_c
+        COMMAND ${RT64_FILE_TO_C} ${OUTNAME}.spv ${TARGET_NAME}BlobSPIRV ${OUTNAME}.spirv.c ${OUTNAME}.spirv.h
+        DEPENDS ${OUTNAME}.spv ${RT64_FILE_TO_C}
         BYPRODUCTS ${OUTNAME}.spirv.h)
     target_sources(${TARGETOBJ} PRIVATE ${OUTNAME}.spirv.c)
 endfunction()
@@ -123,8 +174,8 @@ function(build_shader_dxil_impl TARGETOBJ FILENAME TARGET_NAME OUTNAME)
         COMMAND ${DXC} ${DXC_DXIL_OPTS} ${ARGN} ${FILENAME} /Fo ${OUTNAME}.dxil
         DEPENDS ${FILENAME})
     add_custom_command(OUTPUT ${OUTNAME}.dxil.c
-        COMMAND file_to_c ${OUTNAME}.dxil ${TARGET_NAME}BlobDXIL ${OUTNAME}.dxil.c ${OUTNAME}.dxil.h
-        DEPENDS ${OUTNAME}.dxil file_to_c
+        COMMAND ${RT64_FILE_TO_C} ${OUTNAME}.dxil ${TARGET_NAME}BlobDXIL ${OUTNAME}.dxil.c ${OUTNAME}.dxil.h
+        DEPENDS ${OUTNAME}.dxil ${RT64_FILE_TO_C}
         BYPRODUCTS ${OUTNAME}.dxil.h)
     target_sources(${TARGETOBJ} PRIVATE ${OUTNAME}.dxil.c)
 endfunction()
@@ -143,8 +194,8 @@ function(build_shader_msl_impl TARGETOBJ FILENAME TARGET_NAME OUTNAME)
             COMMAND xcrun -sdk macosx metallib ${OUTNAME}.ir -o ${OUTNAME}.metallib
             DEPENDS ${OUTNAME}.ir)
     add_custom_command(OUTPUT ${OUTNAME}.metal.c
-            COMMAND file_to_c ${OUTNAME}.metallib ${TARGET_NAME}BlobMSL ${OUTNAME}.metal.c ${OUTNAME}.metal.h
-            DEPENDS ${OUTNAME}.metallib file_to_c
+            COMMAND ${RT64_FILE_TO_C} ${OUTNAME}.metallib ${TARGET_NAME}BlobMSL ${OUTNAME}.metal.c ${OUTNAME}.metal.h
+            DEPENDS ${OUTNAME}.metallib ${RT64_FILE_TO_C}
             BYPRODUCTS ${OUTNAME}.metal.h)
     target_sources(${TARGETOBJ} PRIVATE ${OUTNAME}.metal.c)
 endfunction()
@@ -237,8 +288,8 @@ function(preprocess_shader TARGETOBJ SHADERNAME)
     cmake_path(GET OUTNAME PARENT_PATH OUTPUT_DIR)
     preprocess(${FILENAME} ${OUTNAME}.rw ${DXC_COMMON_OPTS})
     add_custom_command(OUTPUT ${OUTNAME}.rw.c
-        COMMAND file_to_c ${OUTNAME}.rw ${TARGET_NAME}Text ${OUTNAME}.rw.c ${OUTNAME}.rw.h
-        DEPENDS ${OUTNAME}.rw file_to_c
+        COMMAND ${RT64_FILE_TO_C} ${OUTNAME}.rw ${TARGET_NAME}Text ${OUTNAME}.rw.c ${OUTNAME}.rw.h
+        DEPENDS ${OUTNAME}.rw ${RT64_FILE_TO_C}
         BYPRODUCTS ${OUTNAME}.rw.h)
     file(MAKE_DIRECTORY ${OUTPUT_DIR})
     target_sources(${TARGETOBJ} PRIVATE ${OUTNAME}.rw.c)
@@ -279,7 +330,12 @@ function(build_ray_shader TARGETOBJ SHADERNAME)
 endfunction()
 
 # Point cmake at src/contrib/mupen64plus-win32-deps/SDL2-2.26.3 for SDL2 on windows, look for an installed package on other systems
-if (WIN32)
+if (RT64_ORBIS_WINDOW_VULKAN)
+    # PS4: no SDL2. The Vulkan surface is VK_EXT_headless_surface and the
+    # window/input layer is compiled out under __ORBIS__.
+    set(SDL2_INCLUDE_DIRS "")
+    set(SDL2_LIBRARIES "")
+elseif (WIN32)
     set(SDL2_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/include")
     set(SDL2_LIBRARIES "SDL2" "SDL2main")
     link_directories("${PROJECT_SOURCE_DIR}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/lib/x64")
@@ -306,6 +362,15 @@ add_compile_definitions(RT64_PSR_DEBUG_HOOKS=${RT64_PSR_DEBUG_HOOKS})
 
 if (CMAKE_SYSTEM_NAME MATCHES "Linux" AND RT64_SDL_WINDOW_VULKAN)
     add_compile_definitions("RT64_SDL_WINDOW_VULKAN")
+endif()
+
+if (RT64_ORBIS_WINDOW_VULKAN)
+    # No SDL2 platform backend for dear imgui on the console; the Inspector is
+    # built with the generic Vulkan renderer only (SDL event plumbing compiled
+    # out under __ORBIS__).
+    set(RT64_IMGUI_SDL2_SOURCES "")
+else()
+    set(RT64_IMGUI_SDL2_SOURCES "${PROJECT_SOURCE_DIR}/src/imgui/imgui_impl_sdl2_custom.cpp")
 endif()
 
 set (SOURCES
@@ -370,7 +435,7 @@ set (SOURCES
     "${PROJECT_SOURCE_DIR}/src/hle/rt64_workload.cpp"
     "${PROJECT_SOURCE_DIR}/src/hle/rt64_workload_queue.cpp"
 
-    "${PROJECT_SOURCE_DIR}/src/imgui/imgui_impl_sdl2_custom.cpp"
+    ${RT64_IMGUI_SDL2_SOURCES}
 
     "${PROJECT_SOURCE_DIR}/src/render/rt64_buffer_uploader.cpp"
     "${PROJECT_SOURCE_DIR}/src/render/rt64_framebuffer_renderer.cpp"
@@ -419,7 +484,7 @@ set (SOURCES
 )
 
 include_directories(
-    "${SDL2_INCLUDE_DIRS}"
+    ${SDL2_INCLUDE_DIRS}
     "${PROJECT_SOURCE_DIR}/src"
     "${PROJECT_SOURCE_DIR}/src/contrib"
     "${PROJECT_SOURCE_DIR}/src/contrib/D3D12MemoryAllocator/include"
@@ -448,12 +513,19 @@ set_target_properties(rt64 PROPERTIES PREFIX "")
 
 # Add common libraries.
 target_link_libraries(rt64 re-spirv)
-target_link_libraries(rt64 nfd)
+if (NOT RT64_ORBIS_WINDOW_VULKAN)
+    target_link_libraries(rt64 nfd)
+endif()
 target_link_libraries(rt64 libzstd_static)
 
 # Add tools.
-add_subdirectory(src/tools/texture_hasher)
-add_subdirectory(src/tools/texture_packer)
+# These are host-side developer tools (texture packing/hashing), never linked into
+# the title; they are skipped under RT64_ORBIS_WINDOW_VULKAN because a cross-built
+# executable cannot run on the build machine.
+if (NOT RT64_ORBIS_WINDOW_VULKAN)
+    add_subdirectory(src/tools/texture_hasher)
+    add_subdirectory(src/tools/texture_packer)
+endif()
 
 # Add any Apple-specific source files and libraries
 if (APPLE)
@@ -486,7 +558,7 @@ endif()
 
 target_link_directories(rt64 PRIVATE ${PROJECT_SOURCE_DIR}/src/contrib/dxc)
 
-if (NOT ANDROID)
+if (NOT ANDROID AND NOT RT64_ORBIS_WINDOW_VULKAN)
     target_link_libraries(rt64 ${SDL2_LIBRARIES})
 endif()
 

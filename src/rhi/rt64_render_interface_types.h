@@ -40,6 +40,11 @@ namespace RT64 {
     typedef HWND RenderWindow;
 #elif defined(RT64_SDL_WINDOW_VULKAN)
     typedef SDL_Window *RenderWindow;
+#elif defined(__ORBIS__)
+    // PS4: no window system handle to wrap. The Vulkan backend builds its
+    // VkSurfaceKHR with VK_EXT_headless_surface (RADV's WSI scans out to
+    // VideoOut from there), so the handle is opaque and carries no payload.
+    typedef void* RenderWindow;
 #elif defined(__ANDROID__)
     typedef ANativeWindow* RenderWindow;
 #elif defined(__linux__)

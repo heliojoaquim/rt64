@@ -24,12 +24,22 @@ namespace RT64 {
         RenderDevice *device = nullptr;
         const RenderSwapChain *swapChain = nullptr;
         UserConfiguration::GraphicsAPI graphicsAPI;
+#   if defined(__ORBIS__)
+        // No SDL window on the console; the Inspector uses the generic ImGui
+        // Vulkan renderer and receives no platform input events.
+        void *sdlWindow = nullptr;
+#   else
         SDL_Window *sdlWindow = nullptr;
+#   endif
         std::unique_ptr<RenderDescriptorSet> descriptorSet;
         std::unique_ptr<VulkanContext> vulkanContext;
         std::mutex frameMutex;
 
+#   if defined(__ORBIS__)
+        Inspector(RenderDevice *device, const RenderSwapChain *swapChain, UserConfiguration::GraphicsAPI graphicsAPI, void *sdlWindow);
+#   else
         Inspector(RenderDevice *device, const RenderSwapChain *swapChain, UserConfiguration::GraphicsAPI graphicsAPI, SDL_Window *sdlWindow);
+#   endif
         ~Inspector();
         void setIniPath(const std::filesystem::path &path);
         void newFrame(RenderWorker *worker);
@@ -38,6 +48,8 @@ namespace RT64 {
 #   ifdef _WIN32
         bool handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 #   endif
+#   if !defined(__ORBIS__)
         bool handleSdlEvent(SDL_Event *event);
+#   endif
     };
 };

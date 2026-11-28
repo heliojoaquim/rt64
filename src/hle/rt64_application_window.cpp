@@ -6,7 +6,9 @@
 
 #include <cassert>
 #include <stdio.h>
+#if !defined(__ORBIS__)
 #include <SDL.h>
+#endif
 
 #if defined(_WIN32)
 #   include <Windows.h>
@@ -59,6 +61,7 @@ namespace RT64 {
         windowWrapper = std::make_unique<CocoaWindow>(window.window);
 #   endif
 
+#   if !defined(__ORBIS__)
         if (listener->usesWindowMessageFilter()) {
             if ((sdlWindow == nullptr) && SDL_WasInit(SDL_INIT_VIDEO)) {
                 // We'd normally install the event filter here, but Mupen does not set its own event filter
@@ -77,10 +80,22 @@ namespace RT64 {
 #           endif
             }
         }
+#   endif
     }
 
     void ApplicationWindow::setup(const char *windowTitle, Listener *listener) {
         assert(windowTitle != nullptr);
+
+#   if defined(__ORBIS__)
+        // No window system on the console. The render interface builds its
+        // VK_EXT_headless_surface swap chain on its own; the extent comes from the
+        // surface capabilities, not from a window. 60 is the fixed HDMI mode.
+        (void)windowTitle;
+        windowHandle = nullptr;
+        refreshRate = 60;
+        setup(windowHandle, listener, 0);
+        return;
+#   else
 
         // Find the right window dimension and placement.
         const int Width = 1280;
@@ -169,6 +184,7 @@ namespace RT64 {
 #   else
         setup(windowHandle, listener, pthread_self());
 #   endif
+#   endif // !__ORBIS__
     }
 
     void ApplicationWindow::setFullScreen(bool newFullScreen) {
@@ -242,7 +258,11 @@ namespace RT64 {
     }
 
     void ApplicationWindow::detectRefreshRate() {
-#   if defined(_WIN32)
+#   if defined(__ORBIS__)
+        // Fixed HDMI mode on the console; the swap chain rate is authoritative and
+        // is refined from the display timing extension when present.
+        refreshRate = 60;
+#   elif defined(_WIN32)
         HMONITOR monitor = MonitorFromWindow(windowHandle, MONITOR_DEFAULTTONEAREST);
         MONITORINFOEX info = {};
         info.cbSize = sizeof(info);
@@ -381,6 +401,7 @@ namespace RT64 {
     }
 #endif
 
+#if !defined(__ORBIS__)
     void ApplicationWindow::sdlCheckFilterInstallation() {
         if (listener->usesWindowMessageFilter() && !sdlEventFilterInstalled && (sdlWindow != nullptr)) {
             if (!SDL_GetEventFilter(&sdlEventFilterStored, &sdlEventFilterUserdata)) {
@@ -409,4 +430,5 @@ namespace RT64 {
             return 1;
         }
     }
+#endif // __ORBIS__
 };

@@ -15,7 +15,9 @@
 // Volk must be included before the ImGui Vulkan backend.
 #include "vulkan/rt64_vulkan.h"
 
+#if !defined(__ORBIS__)
 #include "imgui/imgui_impl_sdl2_custom.h"
+#endif
 #include "imgui/backends/imgui_impl_vulkan.h"
 
 #if defined(_WIN32)
@@ -61,7 +63,11 @@ namespace RT64 {
 
     // Inspector
 
+#if defined(__ORBIS__)
+    Inspector::Inspector(RenderDevice *device, const RenderSwapChain *swapChain, UserConfiguration::GraphicsAPI graphicsAPI, void *sdlWindow) {
+#else
     Inspector::Inspector(RenderDevice *device, const RenderSwapChain *swapChain, UserConfiguration::GraphicsAPI graphicsAPI, SDL_Window *sdlWindow) {
+#endif
         assert(device != nullptr);
         assert(swapChain != nullptr);
 
@@ -76,6 +82,7 @@ namespace RT64 {
         ImPlot::CreateContext();
         ImGui::StyleColorsDark();
 
+#if !defined(__ORBIS__)
         if (sdlWindow != nullptr) {
             ImGui_ImplSDL2_InitForOther(sdlWindow);
         }
@@ -85,6 +92,7 @@ namespace RT64 {
             ImGui_ImplWin32_Init(renderWindow);
 #       endif
         }
+#endif
 
         switch (graphicsAPI) {
         case UserConfiguration::GraphicsAPI::D3D12: {
@@ -161,6 +169,7 @@ namespace RT64 {
             break;
         }
 
+#if !defined(__ORBIS__)
         if (sdlWindow != nullptr) {
             ImGui_ImplSDL2_Shutdown();
         }
@@ -169,6 +178,7 @@ namespace RT64 {
             ImGui_ImplWin32_Shutdown();
 #       endif
         }
+#endif
 
         ImPlot::DestroyContext();
         ImGui::DestroyContext();
@@ -185,6 +195,7 @@ namespace RT64 {
 
         frameMutex.lock();
         
+#if !defined(__ORBIS__)
         if (sdlWindow != nullptr) {
             ImGui_ImplSDL2_NewFrame();
         }
@@ -193,6 +204,7 @@ namespace RT64 {
             ImGui_ImplWin32_NewFrame();
 #       endif
         }
+#endif
 
         switch (graphicsAPI) {
         case UserConfiguration::GraphicsAPI::D3D12: {
@@ -255,6 +267,7 @@ namespace RT64 {
     }
 #endif
 
+#if !defined(__ORBIS__)
     bool Inspector::handleSdlEvent(SDL_Event *event) {
         assert((sdlWindow != nullptr) && "SDL Events shouldn't be handled if SDL was not used.");
 
@@ -270,4 +283,5 @@ namespace RT64 {
         
         return false;
     }
+#endif // !__ORBIS__
 };

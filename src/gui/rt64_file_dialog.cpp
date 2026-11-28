@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cassert>
 
+#if !defined(__ORBIS__)
 #include <nfd.h>
+#endif
 
 namespace RT64 {
     // FileDialog
@@ -15,13 +17,36 @@ namespace RT64 {
     std::atomic<bool> FileDialog::isOpen = false;
 
     void FileDialog::initialize() {
+#if defined(__ORBIS__)
+        // No native file dialog on the console. The GUI that would open one is not
+        // built for PS4 (see RT64_ORBIS_WINDOW_VULKAN in CMakeLists.txt).
+#else
         NFD_Init();
+#endif
     }
 
     void FileDialog::finish() {
+#if !defined(__ORBIS__)
         NFD_Quit();
+#endif
     }
 
+#if defined(__ORBIS__)
+    // Stubs: return an empty path so callers fall back to their defaults.
+    std::filesystem::path FileDialog::getDirectoryPath() {
+        return std::filesystem::path();
+    }
+
+    std::filesystem::path FileDialog::getOpenFilename(const std::vector<FileFilter> &filters) {
+        (void)filters;
+        return std::filesystem::path();
+    }
+
+    std::filesystem::path FileDialog::getSaveFilename(const std::vector<FileFilter> &filters) {
+        (void)filters;
+        return std::filesystem::path();
+    }
+#else
     static std::vector<nfdnfilteritem_t> convertFilters(const std::vector<FileFilter> &filters) {
         std::vector<nfdnfilteritem_t> nfdFilters;
         for (const FileFilter &filter : filters) {
@@ -77,4 +102,5 @@ namespace RT64 {
         isOpen = false;
         return path;
     }
+#endif // __ORBIS__
 };

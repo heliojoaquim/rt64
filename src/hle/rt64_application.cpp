@@ -464,7 +464,9 @@ namespace RT64 {
     }
 
     void Application::updateScreen() {
+#   if !defined(__ORBIS__)
         appWindow->sdlCheckFilterInstallation();
+#   endif
         screenApiProfiler.logAndRestart();
         state->updateScreen(core.decodeVI(), false);
     }
@@ -541,6 +543,7 @@ namespace RT64 {
     }
 #endif
 
+#if !defined(__ORBIS__)
     bool Application::sdlEventFilter(SDL_Event *event) {
         if (userConfig.developerMode && (presentQueue != nullptr) && (state != nullptr) && !FileDialog::isOpen) {
             const std::lock_guard lock(presentQueue->inspectorMutex);
@@ -571,6 +574,7 @@ namespace RT64 {
 
         return false;
     }
+#endif // !__ORBIS__
 
     bool Application::usesWindowMessageFilter() {
         return userConfig.developerMode;

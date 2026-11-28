@@ -424,4 +424,12 @@ namespace RT64 {
         const RenderInterfaceCapabilities &getCapabilities() const override;
         bool isValid() const;
     };
+
+#if defined(__ORBIS__)
+    // PS4 has no Vulkan loader to dlopen; volkInitialize() cannot work there. The
+    // title hands over the ICD's vk_icdGetInstanceProcAddr — the same entry point
+    // the orbis-sdk-v1 bundle's ps4-vkloader forwards every thunk to — before
+    // creating the interface. Only defined for the Orbis build.
+    void SetVulkanLoaderHook(PFN_vkGetInstanceProcAddr hook);
+#endif
 };

@@ -165,7 +165,9 @@ namespace RT64 {
 #   ifdef _WIN32
         bool windowMessageFilter(unsigned int message, WPARAM wParam, LPARAM lParam) override;
 #   endif
+#   if !defined(__ORBIS__)
         bool sdlEventFilter(SDL_Event *event) override;
+#   endif
         bool usesWindowMessageFilter() override;
         void processDeveloperShortcut(DeveloperShortcut developerShortcut);
         void updateUserConfig(bool discardFBs);

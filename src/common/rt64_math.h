@@ -6,6 +6,11 @@
 
 #include "rt64_common.h"
 
+// libc++ does not inject the C math functions into namespace std from <math.h>;
+// only <cmath> does that. RT64 uses std::acos/std::sqrt/... in these helpers, so
+// the header that owns the math utilities includes it explicitly.
+#include <cmath>
+
 namespace RT64 {
     inline constexpr uint32_t swappedOffset(uint32_t i) {
         return i ^ 3;

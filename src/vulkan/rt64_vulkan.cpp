@@ -44,6 +44,13 @@ namespace RT64 {
     // so they're not under the limit set by the device or the backend.
     static const uint32_t MaxQueuesPerFamilyCount = 4;
 
+#if defined(__ORBIS__)
+    // PS4: no Vulkan loader to dlopen. The title installs the ICD's
+    // vk_icdGetInstanceProcAddr here (see ps4_test/rt64_gate_a2) and the
+    // interface initialises volk through volkInitializeCustom instead.
+    static PFN_vkGetInstanceProcAddr VulkanLoaderHook = nullptr;
+#endif
+
     // Required extensions.
 
     static const std::unordered_set<std::string> RequiredInstanceExtensions = {
@@ -56,6 +63,10 @@ namespace RT64 {
 #       if !defined(RT64_SDL_WINDOW_VULKAN)
             VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
 #       endif
+#   elif defined(__ORBIS__)
+        // No window system on the console. The headless surface is what RADV's
+        // WSI turns into a VideoOut scan-out (proven on hardware in Phase 5.3C).
+        VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME,
 #   elif defined(__APPLE__)
         VK_EXT_METAL_SURFACE_EXTENSION_NAME,
         VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
@@ -1976,6 +1987,18 @@ namespace RT64 {
             fprintf(stderr, "vkCreateXlibSurfaceKHR failed with error code 0x%X.\n", res);
             return;
         }
+#   elif defined(__ORBIS__)
+        // No window system: the surface is headless and RADV's WSI owns the
+        // VideoOut scan-out from here on.
+        VkHeadlessSurfaceCreateInfoEXT surfaceCreateInfo = {};
+        surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+
+        VulkanInterface *renderInterface = commandQueue->device->renderInterface;
+        res = vkCreateHeadlessSurfaceEXT(renderInterface->instance, &surfaceCreateInfo, nullptr, &surface);
+        if (res != VK_SUCCESS) {
+            fprintf(stderr, "vkCreateHeadlessSurfaceEXT failed with error code 0x%X.\n", res);
+            return;
+        }
 #   elif defined(__APPLE__)
         assert(renderWindow.window != 0);
         assert(renderWindow.view != 0);
@@ -2305,6 +2328,21 @@ namespace RT64 {
         // The attributes width and height members do not include the border.
         dstWidth = attributes.width;
         dstHeight = attributes.height;
+#   elif defined(__ORBIS__)
+        // Headless surface: the extent is whatever RADV's VideoOut mode reports.
+        // currentExtent is UINT32_MAX only when the surface lets the application
+        // choose, which is not the case on the console.
+        VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(commandQueue->device->physicalDevice, surface, &surfaceCapabilities);
+
+        if (surfaceCapabilities.currentExtent.width != UINT32_MAX) {
+            dstWidth = surfaceCapabilities.currentExtent.width;
+            dstHeight = surfaceCapabilities.currentExtent.height;
+        }
+        else {
+            dstWidth = 1920;
+            dstHeight = 1080;
+        }
 #   elif defined(__APPLE__)
         CocoaWindowAttributes attributes;
         windowWrapper->getWindowAttributes(&attributes);
@@ -4066,7 +4104,20 @@ namespace RT64 {
 #else
     VulkanInterface::VulkanInterface() {
 #endif
+#   if defined(__ORBIS__)
+        // No loader to dlopen on the console: use the hook when the title installed
+        // one, otherwise fall back to volk's own loader (which fails here and says so).
+        VkResult res;
+        if (VulkanLoaderHook != nullptr) {
+            volkInitializeCustom(VulkanLoaderHook);
+            res = (vkCreateInstance != nullptr) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+        }
+        else {
+            res = volkInitialize();
+        }
+#   else
         VkResult res = volkInitialize();
+#   endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
             return;
@@ -4205,6 +4256,12 @@ namespace RT64 {
     bool VulkanInterface::isValid() const {
         return instance != nullptr;
     }
+
+#if defined(__ORBIS__)
+    void SetVulkanLoaderHook(PFN_vkGetInstanceProcAddr hook) {
+        VulkanLoaderHook = hook;
+    }
+#endif
 
     // Global creation function.
 
