@@ -2198,6 +2198,14 @@ namespace RT64 {
         createInfo.imageExtent.height = height;
         createInfo.imageArrayLayers = 1;
         createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+#if defined(__ORBIS__)
+        // The Orbis surface advertises TRANSFER_SRC in supportedUsageFlags (0x9F), but
+        // the created image did not request it, so a title could not read back a
+        // presented frame. Gate C-diag needs exactly that (is the image black, or is
+        // the flip broken?), and any future screenshot path will too. Orbis-only: the
+        // desktop swap chains are unchanged.
+        createInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         createInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
         createInfo.compositeAlpha = pickedAlphaFlag;
