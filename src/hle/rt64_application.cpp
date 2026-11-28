@@ -15,6 +15,12 @@
 #   include "res/bluenoise/LDR_64_64_64_RGB1.h"
 #endif
 
+#if defined(__ORBIS__)
+// Only the Orbis build needs the swap chain's concrete type to learn which format
+// the WSI actually gave it (the console offers R8G8B8A8, not B8G8R8A8).
+#   include "vulkan/rt64_vulkan.h"
+#endif
+
 //#define LOG_DISPLAY_LISTS
 
 namespace RT64 {
@@ -298,7 +304,14 @@ namespace RT64 {
         // Create the shader library.
         const RenderMultisampling multisampling = RasterShader::generateMultisamplingPattern(userConfig.msaaSampleCount(), device->getCapabilities().sampleLocations);
         shaderLibrary = std::make_unique<ShaderLibrary>(usesHDR, usesHardwareResolve);
+#if defined(__ORBIS__)
+        // The swap chain's real format, not the one requested: on Orbis the WSI
+        // offers R8G8B8A8_UNORM and VulkanSwapChain falls back to it.
+        const RenderFormat presentFormat = static_cast<VulkanSwapChain *>(swapChain.get())->format;
+        shaderLibrary->setupCommonShaders(renderInterface.get(), device.get(), presentFormat);
+#else
         shaderLibrary->setupCommonShaders(renderInterface.get(), device.get());
+#endif
         shaderLibrary->setupMultisamplingShaders(renderInterface.get(), device.get(), multisampling);
 
         // Create the shader caches.

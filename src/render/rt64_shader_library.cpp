@@ -183,7 +183,7 @@ namespace RT64 {
 
     ShaderLibrary::~ShaderLibrary() { }
 
-    void ShaderLibrary::setupCommonShaders(RenderInterface *rhi, RenderDevice *device) {
+    void ShaderLibrary::setupCommonShaders(RenderInterface *rhi, RenderDevice *device, RenderFormat presentFormat) {
         assert(rhi != nullptr);
         assert(device != nullptr);
 
@@ -599,7 +599,12 @@ namespace RT64 {
             RenderGraphicsPipelineDesc pipelineDesc;
             pipelineDesc.vertexShader = fullScreenVertexShader.get();
             pipelineDesc.pixelShader = regularShader.get();
-            pipelineDesc.renderTargetFormat[0] = RenderFormat::B8G8R8A8_UNORM; // TODO: Use whatever format the swap chain was created with.
+            // The VI pipelines render into the swap chain image, so their render pass
+            // must use the swap chain's real format. The Orbis WSI hands out
+            // R8G8B8A8_UNORM (VulkanSwapChain's fallback), not the B8G8R8A8_UNORM a
+            // desktop surface offers, and a mismatched render pass would make the
+            // first VI draw fail (Phase 6.C-diag root cause, same class of bug).
+            pipelineDesc.renderTargetFormat[0] = presentFormat;
             pipelineDesc.renderTargetBlend[0] = RenderBlendDesc::Copy();
             pipelineDesc.renderTargetCount = 1;
             pipelineDesc.pipelineLayout = videoInterfaceNearest.pipelineLayout.get();

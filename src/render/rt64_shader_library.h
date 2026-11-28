@@ -62,7 +62,11 @@ namespace RT64 {
 
         ShaderLibrary(bool usesHDR, bool usesHardwareResolve);
         ~ShaderLibrary();
-        void setupCommonShaders(RenderInterface *rhi, RenderDevice *device);
+        // presentFormat: the format the swap chain was actually created with. The
+        // Video Interface pipelines draw straight into the swap chain image, so their
+        // render pass has to use that format. Defaults to B8G8R8A8_UNORM, which is
+        // what every desktop backend hands out, so existing callers are unchanged.
+        void setupCommonShaders(RenderInterface *rhi, RenderDevice *device, RenderFormat presentFormat = RenderFormat::B8G8R8A8_UNORM);
         void setupMultisamplingShaders(RenderInterface *rhi, RenderDevice *device, const RenderMultisampling &multisampling);
     };
 };
