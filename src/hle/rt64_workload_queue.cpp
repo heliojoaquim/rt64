@@ -10,6 +10,28 @@
 
 #define ENABLE_HIGH_RESOLUTION_RENDERER 1
 
+#if defined(__ORBIS__)
+#include <atomic>
+#include <chrono>
+// Non-static trace entry defined in rt64_vulkan.cpp (dual channel: gate_log +
+// psr_boot_trace.log).
+extern "C" void rt64_trace_line(const char* fmt, ...);
+
+namespace {
+    inline uint64_t rt64frame_now_us() {
+        using namespace std::chrono;
+        return (uint64_t)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+    // Per-frame phase accumulators (microseconds), published every 60 frames.
+    std::atomic<uint64_t> g_rt64frame_rsp_us{0};
+    std::atomic<uint64_t> g_rt64frame_fb_us{0};
+    std::atomic<uint64_t> g_rt64frame_rec_us{0};
+    std::atomic<uint64_t> g_rt64frame_sub_us{0};
+    std::atomic<uint64_t> g_rt64frame_gpu_us{0};
+    uint32_t g_rt64frame_count = 0;   // frames in the current window (render thread only)
+}
+#endif
+
 namespace RT64 {
     static const int ReferenceHeight = 240;
     static const int ReferenceInterlacedHeight = 480;
@@ -306,6 +328,15 @@ namespace RT64 {
 
         rendererProfiler.start();
 
+#if defined(__ORBIS__)
+        // T2: per-frame phase timing (microseconds). rsp = RSP/vertex processors,
+        // record = command recording (recordFramebuffer), submit = execute(),
+        // gpu = wait(); fbsetup is the remainder (target/texture setup + the
+        // interpolation processors + misc) — computed at the end.
+        const uint64_t pf_frame_start = rt64frame_now_us();
+        uint64_t pf_rsp = 0, pf_rec = 0, pf_sub = 0, pf_gpu = 0;
+#endif
+
         const bool aspectRatioAdjustment = (abs(workloadConfig.aspectRatioScale - 1.0f) > 1e-6f);
         const bool processProjections = aspectRatioAdjustment || prevFrame.matched|| curFrame.isDebuggerCameraEnabled(*this);
         bool uploadProjections = false;
@@ -390,7 +421,13 @@ namespace RT64 {
                 rspParams.outputBuffers = &workload.outputBuffers;
                 rspParams.prevFrameWeight = prevFrameWeight;
                 rspParams.curFrameWeight = curFrameWeight;
+#if defined(__ORBIS__)
+                const uint64_t pf_t_rsp = rt64frame_now_us();
+#endif
                 rspProcessor->process(rspParams);
+#if defined(__ORBIS__)
+                pf_rsp += rt64frame_now_us() - pf_t_rsp;
+#endif
             }
 
             const bool processWorldVertices = prevFrame.matched;
@@ -404,7 +441,13 @@ namespace RT64 {
                 vertexParams.outputBuffers = &workload.outputBuffers;
                 vertexParams.curFrameWeight = curFrameWeight;
                 vertexParams.prevFrameWeight = prevFrameWeight;
+#if defined(__ORBIS__)
+                const uint64_t pf_t_vtx = rt64frame_now_us();
+#endif
                 vertexProcessor->process(vertexParams);
+#if defined(__ORBIS__)
+                pf_rsp += rt64frame_now_us() - pf_t_vtx;
+#endif
             }
 
             hlslpp::float2 fixedResScale;
@@ -843,7 +886,13 @@ namespace RT64 {
                         }
                     }
                     
+#if defined(__ORBIS__)
+                    const uint64_t pf_t_rec = rt64frame_now_us();
+#endif
                     framebufferRenderer->recordFramebuffer(ext.workloadGraphicsWorker, framebufferIndex++);
+#if defined(__ORBIS__)
+                    pf_rec += rt64frame_now_us() - pf_t_rec;
+#endif
 
                     // Transition the render targets in case the present queue will show them so it doesn't have to perform transitions.
                     if (colorTarget != nullptr && depthTarget != nullptr) {
@@ -893,8 +942,18 @@ namespace RT64 {
 
             ext.workloadGraphicsWorker->commandList->end();
             framebufferRenderer->waitForUploaders();
+#if defined(__ORBIS__)
+            const uint64_t pf_t_sub = rt64frame_now_us();
+#endif
             ext.workloadGraphicsWorker->execute();
+#if defined(__ORBIS__)
+            pf_sub += rt64frame_now_us() - pf_t_sub;
+            const uint64_t pf_t_gpu = rt64frame_now_us();
+#endif
             ext.workloadGraphicsWorker->wait();
+#if defined(__ORBIS__)
+            pf_gpu += rt64frame_now_us() - pf_t_gpu;
+#endif
             workerMutex.unlock();
 
             // Indicate to the texture cache it's safe to delete the textures if no locks are active.
@@ -906,6 +965,33 @@ namespace RT64 {
         }
 
         framebufferRenderer->advanceFrame(workloadConfig.raytracingEnabled);
+
+#if defined(__ORBIS__)
+        // T2: publish this frame's phases and emit the average every 60 frames.
+        {
+            const uint64_t pf_total = rt64frame_now_us() - pf_frame_start;
+            const uint64_t pf_accounted = pf_rsp + pf_rec + pf_sub + pf_gpu;
+            const uint64_t pf_fb = (pf_total > pf_accounted) ? (pf_total - pf_accounted) : 0;
+            g_rt64frame_rsp_us.fetch_add(pf_rsp, std::memory_order_relaxed);
+            g_rt64frame_fb_us.fetch_add(pf_fb, std::memory_order_relaxed);
+            g_rt64frame_rec_us.fetch_add(pf_rec, std::memory_order_relaxed);
+            g_rt64frame_sub_us.fetch_add(pf_sub, std::memory_order_relaxed);
+            g_rt64frame_gpu_us.fetch_add(pf_gpu, std::memory_order_relaxed);
+            if (++g_rt64frame_count >= 60) {
+                const double n = (double)g_rt64frame_count;
+                const uint64_t rsp = g_rt64frame_rsp_us.exchange(0, std::memory_order_relaxed);
+                const uint64_t fb = g_rt64frame_fb_us.exchange(0, std::memory_order_relaxed);
+                const uint64_t rec = g_rt64frame_rec_us.exchange(0, std::memory_order_relaxed);
+                const uint64_t sub = g_rt64frame_sub_us.exchange(0, std::memory_order_relaxed);
+                const uint64_t gpu = g_rt64frame_gpu_us.exchange(0, std::memory_order_relaxed);
+                rt64_trace_line("[rt64frame] rsp=%.2fms fbsetup=%.2fms record=%.2fms submit=%.2fms gpu=%.2fms (avg of %u frames)",
+                                rsp / 1000.0 / n, fb / 1000.0 / n, rec / 1000.0 / n,
+                                sub / 1000.0 / n, gpu / 1000.0 / n, g_rt64frame_count);
+                g_rt64frame_count = 0;
+            }
+        }
+#endif
+
         rendererProfiler.end();
         rendererProfiler.log();
         rendererProfiler.reset();

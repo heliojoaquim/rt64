@@ -25,6 +25,7 @@
 #   include <sys/stat.h>   // mkdir for /data/pokestadium (pipeline cache)
 #   include <vector>       // pipeline cache blob
 #   include <chrono>       // pipeline cache saver thread cadence
+#   include <cerrno>       // errno for the load diagnostics
 #endif
 
 #if DLSS_ENABLED
@@ -47,17 +48,15 @@
 
 namespace RT64 {
 #if defined(__ORBIS__)
-    // The console channel for allocator/creation failures: one
-    // open(O_APPEND)+write+close per line on /data/gate_log.txt — the file the
-    // crash handler and the boot trace already prove delivers. No state, no
-    // static, safe from any rt64 thread (O_APPEND makes the append atomic enough
-    // for diagnostics). Deliberately NOT a counter/ring: rt64 has no ultra_trace.
-    static void rt64_trace_fail(const char* fmt, ...) {
-        char buf[192];
-        va_list ap;
-        va_start(ap, fmt);
+    // The console channel for allocator/creation/frame diagnostics: one
+    // open(O_APPEND)+write+close per line. Written to BOTH /data/gate_log.txt
+    // (what the crash handler uses) AND /data/psr_boot_trace.log (the O_APPEND
+    // boot trace that is NEVER truncated), so a line emitted before a game
+    // restart cannot be lost when the next process truncates gate_log. No state,
+    // safe from any rt64 thread (O_APPEND makes the append atomic enough).
+    static void rt64_trace_emit_v(const char* fmt, va_list ap) {
+        char buf[256];
         int n = std::vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
-        va_end(ap);
         if (n <= 0) {
             return;
         }
@@ -65,13 +64,33 @@ namespace RT64 {
             n = (int)sizeof(buf) - 2;
         }
         buf[n] = '\n';
-        const int fd = open("/data/gate_log.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd < 0) {
-            return;
+        for (const char* path : {"/data/gate_log.txt", "/data/psr_boot_trace.log"}) {
+            const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                (void)write(fd, buf, (size_t)n + 1);
+                (void)close(fd);
+            }
         }
-        (void)write(fd, buf, (size_t)n + 1);
-        (void)close(fd);
     }
+
+    static void rt64_trace_fail(const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        rt64_trace_emit_v(fmt, ap);
+        va_end(ap);
+    }
+
+    // Non-static entry for other rt64 translation units (e.g. the per-frame
+    // timing in rt64_workload_queue.cpp). Same dual channel.
+    extern "C" void rt64_trace_line(const char* fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        rt64_trace_emit_v(fmt, ap);
+        va_end(ap);
+    }
+
+    // T1(c): one-time proof that the pipeline creation uses the SAME loaded cache.
+    static int g_pipe_first_logged = 0;
 #endif
 
     // Backend constants.
@@ -1600,6 +1619,10 @@ namespace RT64 {
         }
 #if defined(__ORBIS__)
         device->pipelineCacheCreates.fetch_add(1, std::memory_order_relaxed);
+        if (__atomic_exchange_n(&g_pipe_first_logged, 1, __ATOMIC_RELAXED) == 0) {
+            rt64_trace_fail("[pipeline cache] first pipeline created WITH cache=%p (device cache)",
+                            (void*)device->pipelineCache);
+        }
 #endif
     }
 
@@ -3967,19 +3990,42 @@ namespace RT64 {
         {
             mkdir("/data/pokestadium", 0777);  // ignore EEXIST / failures
             std::vector<uint8_t> cacheData;
-            FILE* f = std::fopen("/data/pokestadium/pipelines.bin", "rb");
-            if (f != nullptr) {
-                std::fseek(f, 0, SEEK_END);
-                const long sz = std::ftell(f);
-                std::fseek(f, 0, SEEK_SET);
-                if (sz > 0) {
-                    cacheData.resize((size_t)sz);
-                    const size_t got = std::fread(cacheData.data(), 1, (size_t)sz, f);
-                    if (got != (size_t)sz) {
+            // POSIX open/read (the primitive main_ps4 proves works early on this
+            // console), not stdio, so the load is independent of any libc stdio
+            // quirk. The outcome is logged explicitly to the persistent channel so
+            // "did the load run?" is never ambiguous again.
+            const int fd = open("/data/pokestadium/pipelines.bin", O_RDONLY);
+            if (fd >= 0) {
+                struct stat st = {};
+                if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                    cacheData.resize((size_t)st.st_size);
+                    size_t got = 0;
+                    while (got < cacheData.size()) {
+                        const ssize_t r = read(fd, cacheData.data() + got,
+                                               cacheData.size() - got);
+                        if (r <= 0) {
+                            break;
+                        }
+                        got += (size_t)r;
+                    }
+                    if (got != cacheData.size()) {
+                        rt64_trace_fail("[pipeline cache] load: short read %zu/%zu — ignoring file",
+                                        got, cacheData.size());
                         cacheData.clear();
                     }
+                    else {
+                        rt64_trace_fail("[pipeline cache] load: file=%lld bytes read=%zu",
+                                        (long long)st.st_size, cacheData.size());
+                    }
                 }
-                std::fclose(f);
+                else {
+                    rt64_trace_fail("[pipeline cache] load: file exists but size=0 / stat failed");
+                }
+                close(fd);
+            }
+            else {
+                rt64_trace_fail("[pipeline cache] load: /data/pokestadium/pipelines.bin not found (errno=%d) — first run",
+                                errno);
             }
             VkPipelineCacheCreateInfo cacheInfo = {};
             cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -3987,13 +4033,13 @@ namespace RT64 {
             cacheInfo.pInitialData = cacheData.empty() ? nullptr : cacheData.data();
             const VkResult cacheRes = vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache);
             if (cacheRes != VK_SUCCESS) {
-                rt64_trace_fail("[pipeline cache] vkCreatePipelineCache failed 0x%X (no cache)",
+                rt64_trace_fail("[pipeline cache] vkCreatePipelineCache FAILED 0x%X (no cache)",
                                 cacheRes);
                 pipelineCache = VK_NULL_HANDLE;
             }
             else {
-                rt64_trace_fail("[pipeline cache] created; loaded %zu bytes from /data/pokestadium/pipelines.bin",
-                                cacheData.size());
+                rt64_trace_fail("[pipeline cache] created; loaded %zu bytes from /data/pokestadium/pipelines.bin (handle=%p)",
+                                cacheData.size(), (void*)pipelineCache);
             }
         }
         pipelineCacheStart();
