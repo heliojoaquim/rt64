@@ -272,7 +272,14 @@ namespace RT64 {
 
         if (ext.sharedResources->userConfigChanged) {
             idleMutex.lock();
+#if defined(__ORBIS__)
+            // T3.2: the desktop power-state workaround made the idle loop submit
+            // ~450 times per second on the PS4 (it polls the queue constantly).
+            // Off there: the console has no such power state to work around.
+            idleActive = false;
+#else
             idleActive = ext.sharedResources->userConfig.idleWorkActive;
+#endif
             idleMutex.unlock();
             idleCondition.notify_all();
         }
@@ -921,6 +928,11 @@ namespace RT64 {
 
     void WorkloadQueue::renderThreadLoop() {
         Thread::setCurrentThreadName("RT64 Workload");
+#if defined(__ORBIS__)
+        // T3.3 (Conker-PS4): the workload/present thread must outrank the shader
+        // compilers (which sit at 767 on cores 4-6) or frames slip behind codegen.
+        Thread::setCurrentThreadPriority(Thread::Priority::High);
+#endif
 
         WorkloadConfiguration workloadConfig;
         int64_t logicalTicks = 0;

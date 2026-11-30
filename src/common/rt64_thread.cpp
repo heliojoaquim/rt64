@@ -15,6 +15,14 @@
 #endif
 
 namespace RT64 {
+#   if defined(__ORBIS__)
+    // T3.3: Orbis scheduling calls, declared with asm labels on purpose. The
+    // bundle's libkernel.h is reachable from this TU and declares
+    // scePthreadSetaffinity() with an EMPTY parameter list (unusable in C++), so a
+    // plain declaration would conflict. Same technique as ps4_game/ps4_shims.cpp.
+    extern "C" int rt64_sce_pthread_setprio(pthread_t, int) __asm__("scePthreadSetprio");
+    extern "C" int rt64_sce_pthread_setaffinity(pthread_t, uint64_t) __asm__("scePthreadSetaffinity");
+#   endif
 #   if defined(_WIN32)
     static int toWindowsPriority(Thread::Priority priority) {
         switch (priority) {
@@ -55,7 +63,44 @@ namespace RT64 {
     void Thread::setCurrentThreadPriority(Priority priority) {
 #   if defined(_WIN32)
         SetThreadPriority(GetCurrentThread(), toWindowsPriority(priority));
-#   elif defined(__linux__) || defined(__APPLE__) || defined(__ORBIS__)
+#   elif defined(__ORBIS__)
+        // T3.3: the Orbis kernel ranks 256 (highest) .. 767 (lowest) and starts
+        // new threads at 700. Same mapping as the Conker-PS4 patch. The shader
+        // compilers (Idle/Lowest) get the lowest priority AND are pinned to cores
+        // 4-6 (mask 0x70) so they never steal the game's cores — the cause of the
+        // Conker v00.05 low frame rate. Everything else keeps its inherited mask.
+        //
+        // Declared at file scope above (asm label): the SDK header's
+        // scePthreadSetaffinity() has an empty parameter list and cannot be used.
+        int nativePriority = 700;
+        uint64_t affinity = 0x7F;
+        bool pinCompilers = false;
+        switch (priority) {
+        case Priority::Idle:
+        case Priority::Lowest:
+            nativePriority = 767;
+            affinity = 0x70;      // cores 4-6 only
+            pinCompilers = true;
+            break;
+        case Priority::Low:
+            nativePriority = 720;
+            break;
+        case Priority::Normal:
+            nativePriority = 700;
+            break;
+        case Priority::High:
+            nativePriority = 660;
+            break;
+        case Priority::Highest:
+            nativePriority = 640;
+            break;
+        }
+
+        (void)rt64_sce_pthread_setprio(pthread_self(), nativePriority);
+        if (pinCompilers) {
+            (void)rt64_sce_pthread_setaffinity(pthread_self(), affinity);
+        }
+#   elif defined(__linux__) || defined(__APPLE__)
         // On Linux, thread priorities can't be changed under the default scheduler policy (SCHED_OTHER) and the other policies
         // that are available without root privileges are lower priority. Instead you can set the thread's "nice" value, which ranges
         // from -20 to 19 (lower being higher priority). However, by strict POSIX spec "nice" is meant to be per-process instead of

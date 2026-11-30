@@ -73,7 +73,14 @@ namespace RT64 {
         this->appConfig = appConfig;
 
         frameCounter = 0;
+#if defined(__ORBIS__)
+        // T3.1: std::thread::hardware_concurrency() cannot see the app's CPU mask
+        // on Orbis; the SFO grants 7 cores and that is what the thread split
+        // (raster/ubershader/texture pools) has to assume.
+        threadsAvailable = 7;
+#else
         threadsAvailable = std::max(std::thread::hardware_concurrency(), 1U);
+#endif
         freeCamClearQueued = false;
 
         if (appConfig.detectDataPath) {

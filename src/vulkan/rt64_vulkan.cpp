@@ -3742,6 +3742,22 @@ namespace RT64 {
         pickFamilyQueue(RenderCommandListType::COMPUTE, VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
         pickFamilyQueue(RenderCommandListType::COPY, VK_QUEUE_TRANSFER_BIT);
 
+#if defined(__ORBIS__)
+        // Conker-PS4 fix (the origin of the radv_barrier SEGV on the transition to
+        // gameplay): the WSI on this platform DROPS semaphores, which loses the
+        // device when compute/copy run on a different queue family than the
+        // graphics queue — the cross-family barriers come back with NULL handles
+        // and radv_image_queue_family_mask dereferences them.
+        // Force all three command list types onto the DIRECT family and one queue.
+        {
+            const uint32_t directFamily = queueFamilyIndices[toFamilyIndex(RenderCommandListType::DIRECT)];
+            std::fill(queueFamilyUsed.begin(), queueFamilyUsed.end(), false);
+            queueFamilyIndices[toFamilyIndex(RenderCommandListType::COMPUTE)] = directFamily;
+            queueFamilyIndices[toFamilyIndex(RenderCommandListType::COPY)] = directFamily;
+            queueFamilyUsed[directFamily] = true;
+        }
+#endif
+
         // Create the struct to store the virtual queues.
         queueFamilies.resize(queueFamilyCount);
 
@@ -3753,7 +3769,14 @@ namespace RT64 {
             if (queueFamilyUsed[i]) {
                 VkDeviceQueueCreateInfo queueCreateInfo = {};
                 queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+#if defined(__ORBIS__)
+                // One queue per family (Conker-PS4): with COMPUTE/COPY forced onto
+                // the DIRECT family there is one family left in use, and the WSI's
+                // dropped-semaphore model only tolerates a single queue there.
+                queueCreateInfo.queueCount = 1;
+#else
                 queueCreateInfo.queueCount = std::min(queueFamilyProperties[i].queueCount, MaxQueuesPerFamilyCount);
+#endif
                 queueCreateInfo.queueFamilyIndex = i;
                 queueCreateInfo.pQueuePriorities = queuePriorities.data();
                 queueCreateInfos.emplace_back(queueCreateInfo);
