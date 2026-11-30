@@ -12,6 +12,17 @@
 #include <climits>
 #include <unordered_map>
 
+#if defined(__ORBIS__)
+// QA-6N-03: rt64 does not link the ultramodern trace helpers (its include path
+// does not carry them), so allocator failures are reported through the primitive
+// that survives on the console: raw write(2) of a formatted line. fd 2 is
+// /data/psr_stdio.log after main's dup2, and write() is what actually reaches the
+// file (stdio on this libc is the layer that drops bytes).
+#   include <cstdarg>
+#   include <cstdio>
+#   include <unistd.h>
+#endif
+
 #if DLSS_ENABLED
 #   include "render/rt64_dlss.h"
 #endif
@@ -31,6 +42,27 @@
 // - Fix resource pools.
 
 namespace RT64 {
+#if defined(__ORBIS__)
+    // QA-6N-03: the console channel for allocator failures. Same shape as
+    // ps4trace::emit (open-less: fd 2 is already /data/psr_stdio.log): format,
+    // append a newline, one raw write. Never allocates, never uses a guard.
+    static void rt64_trace_fail(const char* fmt, ...) {
+        char buf[192];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = std::vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+        va_end(ap);
+        if (n <= 0) {
+            return;
+        }
+        if ((size_t)n >= sizeof(buf) - 1) {
+            n = (int)sizeof(buf) - 2;
+        }
+        buf[n] = '\n';
+        (void)write(2, buf, (size_t)n + 1);
+    }
+#endif
+
     // Backend constants.
 
     // Required buffer alignment for acceleration structures.
@@ -824,6 +856,11 @@ namespace RT64 {
 
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateBuffer failed with error code 0x%X.\n", res);
+#if defined(__ORBIS__)
+            // QA-6N-03: same failure, on the channel that survives (semantics
+            // unchanged: the constructor still returns and the handle stays NULL).
+            rt64_trace_fail("[rt64] vmaCreateBuffer FAILED res=0x%X (buffer NULL follows)", res);
+#endif
             return;
         }
     }
@@ -931,6 +968,12 @@ namespace RT64 {
         VkResult res = vmaCreateImage(device->allocator, &imageInfo, &createInfo, &vk, &allocation, &allocationInfo);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaCreateImage failed with error code 0x%X.\n", res);
+#if defined(__ORBIS__)
+            // QA-6N-03: the prime suspect for the NULL image of the run #14 SEGV
+            // (radv_image_queue_family_mask). Semantics unchanged — the handle
+            // still stays NULL — but now the failure is visible in the trace file.
+            rt64_trace_fail("[rt64] vmaCreateImage FAILED res=0x%X (image NULL follows)", res);
+#endif
             return;
         }
 
