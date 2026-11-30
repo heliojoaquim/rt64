@@ -4,6 +4,13 @@
 
 #include "rt64_raster_shader.h"
 
+#if defined(__ORBIS__)
+#include <chrono>
+#include <cstddef>
+// Non-static trace entry defined in rt64_vulkan.cpp (gate_log + psr_boot_trace.log).
+extern "C" void rt64_trace_line(const char* fmt, ...);
+#endif
+
 #include "xxHash/xxh3.h"
 
 #include "shaders/RenderParams.hlsli.rw.h"
@@ -600,9 +607,23 @@ namespace RT64 {
 
     void RasterShaderUber::waitForPipelineCreation() {
         if (!pipelinesCreated) {
+#if defined(__ORBIS__)
+            // T3: how long the boot waits for the ubershader pipeline threads to
+            // finish. A large value means the ubershader pipelines are on the
+            // critical path at boot.
+            const auto wait_start = std::chrono::steady_clock::now();
+            const size_t thread_count = pipelineThreads.size();
+#endif
             for (std::unique_ptr<std::thread> &thread : pipelineThreads) {
                 thread->join();
             }
+#if defined(__ORBIS__)
+            const long long waited_ms =
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - wait_start).count();
+            rt64_trace_line("[rt64] ubershader pipelines ready (waited %lld ms, %zu threads)",
+                            waited_ms, thread_count);
+#endif
 
             pipelineThreads.clear();
             pipelineThreadCreations.clear();
