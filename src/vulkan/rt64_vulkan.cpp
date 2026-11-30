@@ -14,12 +14,13 @@
 
 #if defined(__ORBIS__)
 // QA-6N-03: rt64 does not link the ultramodern trace helpers (its include path
-// does not carry them), so allocator failures are reported through the primitive
-// that survives on the console: raw write(2) of a formatted line. fd 2 is
-// /data/psr_stdio.log after main's dup2, and write() is what actually reaches the
-// file (stdio on this libc is the layer that drops bytes).
+// does not carry them), so allocator failures are reported through the channel
+// PROVEN to deliver on this console: open("/data/gate_log.txt", O_APPEND) + one
+// raw write + close, per line — exactly what the crash handler and the boot trace
+// use. (stdio/dup2 keeps producing 0-byte files here; fd 2 is not a channel.)
 #   include <cstdarg>
 #   include <cstdio>
+#   include <fcntl.h>
 #   include <unistd.h>
 #endif
 
@@ -43,9 +44,11 @@
 
 namespace RT64 {
 #if defined(__ORBIS__)
-    // QA-6N-03: the console channel for allocator failures. Same shape as
-    // ps4trace::emit (open-less: fd 2 is already /data/psr_stdio.log): format,
-    // append a newline, one raw write. Never allocates, never uses a guard.
+    // The console channel for allocator/creation failures: one
+    // open(O_APPEND)+write+close per line on /data/gate_log.txt — the file the
+    // crash handler and the boot trace already prove delivers. No state, no
+    // static, safe from any rt64 thread (O_APPEND makes the append atomic enough
+    // for diagnostics). Deliberately NOT a counter/ring: rt64 has no ultra_trace.
     static void rt64_trace_fail(const char* fmt, ...) {
         char buf[192];
         va_list ap;
@@ -59,7 +62,12 @@ namespace RT64 {
             n = (int)sizeof(buf) - 2;
         }
         buf[n] = '\n';
-        (void)write(2, buf, (size_t)n + 1);
+        const int fd = open("/data/gate_log.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) {
+            return;
+        }
+        (void)write(fd, buf, (size_t)n + 1);
+        (void)close(fd);
     }
 #endif
 
@@ -912,6 +920,9 @@ namespace RT64 {
         VkResult res = vkCreateBufferView(buffer->device->vk, &createInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateBufferView failed with error code 0x%X.\n", res);
+#if defined(__ORBIS__)
+            rt64_trace_fail("[rt64] vkCreateBufferView FAILED res=0x%X (view NULL follows)", res);
+#endif
             return;
         }
     }
@@ -1014,6 +1025,11 @@ namespace RT64 {
         VkResult res = vkCreateImageView(device->vk, &viewInfo, nullptr, &imageView);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+#if defined(__ORBIS__)
+            // A texture with a valid VkImage and a NULL view is one of the shapes
+            // that reaches the RADV barrier code as a NULL handle.
+            rt64_trace_fail("[rt64] vkCreateImageView FAILED res=0x%X (imageView NULL follows)", res);
+#endif
             return;
         }
     }
@@ -1059,6 +1075,10 @@ namespace RT64 {
         VkResult res = vkCreateImageView(texture->device->vk, &viewInfo, nullptr, &vk);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateImageView failed with error code 0x%X.\n", res);
+#if defined(__ORBIS__)
+            rt64_trace_fail("[rt64] vkCreateImageView(texture view) FAILED res=0x%X "
+                            "(texture view NULL follows)", res);
+#endif
             return;
         }
     }
