@@ -22,6 +22,9 @@
 #   include <cstdio>
 #   include <fcntl.h>
 #   include <unistd.h>
+#   include <sys/stat.h>   // mkdir for /data/pokestadium (pipeline cache)
+#   include <vector>       // pipeline cache blob
+#   include <chrono>       // pipeline cache saver thread cadence
 #endif
 
 #if DLSS_ENABLED
@@ -1361,11 +1364,18 @@ namespace RT64 {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.stage = stageInfo;
 
+#if defined(__ORBIS__)
+        VkResult res = vkCreateComputePipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+#else
         VkResult res = vkCreateComputePipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+#endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateComputePipelines failed with error code 0x%X.\n", res);
             return;
         }
+#if defined(__ORBIS__)
+        device->pipelineCacheCreates.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     VulkanComputePipeline::~VulkanComputePipeline() {
@@ -1579,11 +1589,18 @@ namespace RT64 {
         pipelineInfo.layout = pipelineLayout->vk;
         pipelineInfo.renderPass = renderPass;
 
+#if defined(__ORBIS__)
+        VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+#else
         VkResult res = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
+#endif
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateGraphicsPipelines failed with error code 0x%X.\n", res);
             return;
         }
+#if defined(__ORBIS__)
+        device->pipelineCacheCreates.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     VulkanGraphicsPipeline::~VulkanGraphicsPipeline() {
@@ -3939,6 +3956,48 @@ namespace RT64 {
 
         // Fill Vulkan-only capabilities.
         loadStoreOpNoneSupported = supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
+
+#if defined(__ORBIS__)
+        // T2: device-level VkPipelineCache, loaded from /data/pokestadium/
+        // pipelines.bin if present, and a background thread that persists it every
+        // 20 s when new pipelines were compiled. A failed create is not fatal: we
+        // fall back to a null cache (pipelines still build, just not persisted).
+        // VkPipelineCache is one of Vulkan's thread-safe objects, so the saver
+        // thread's vkGetPipelineCacheData may run concurrently with creation.
+        {
+            mkdir("/data/pokestadium", 0777);  // ignore EEXIST / failures
+            std::vector<uint8_t> cacheData;
+            FILE* f = std::fopen("/data/pokestadium/pipelines.bin", "rb");
+            if (f != nullptr) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                if (sz > 0) {
+                    cacheData.resize((size_t)sz);
+                    const size_t got = std::fread(cacheData.data(), 1, (size_t)sz, f);
+                    if (got != (size_t)sz) {
+                        cacheData.clear();
+                    }
+                }
+                std::fclose(f);
+            }
+            VkPipelineCacheCreateInfo cacheInfo = {};
+            cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            cacheInfo.initialDataSize = cacheData.size();
+            cacheInfo.pInitialData = cacheData.empty() ? nullptr : cacheData.data();
+            const VkResult cacheRes = vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache);
+            if (cacheRes != VK_SUCCESS) {
+                rt64_trace_fail("[pipeline cache] vkCreatePipelineCache failed 0x%X (no cache)",
+                                cacheRes);
+                pipelineCache = VK_NULL_HANDLE;
+            }
+            else {
+                rt64_trace_fail("[pipeline cache] created; loaded %zu bytes from /data/pokestadium/pipelines.bin",
+                                cacheData.size());
+            }
+        }
+        pipelineCacheStart();
+#endif
     }
 
     VulkanDevice::~VulkanDevice() {
@@ -4211,7 +4270,82 @@ namespace RT64 {
         }
     }
 
+#if defined(__ORBIS__)
+    void VulkanDevice::savePipelineCache() {
+        if (vk == VK_NULL_HANDLE || pipelineCache == VK_NULL_HANDLE) {
+            return;
+        }
+        size_t dataSize = 0;
+        VkResult res = vkGetPipelineCacheData(vk, pipelineCache, &dataSize, nullptr);
+        if (res != VK_SUCCESS || dataSize == 0) {
+            rt64_trace_fail("[pipeline cache] getData size failed 0x%X", res);
+            return;
+        }
+        std::vector<uint8_t> data(dataSize);
+        res = vkGetPipelineCacheData(vk, pipelineCache, &dataSize, data.data());
+        if (res != VK_SUCCESS) {
+            rt64_trace_fail("[pipeline cache] getData failed 0x%X", res);
+            return;
+        }
+        mkdir("/data/pokestadium", 0777);
+        const char* part = "/data/pokestadium/pipelines.bin.part";
+        FILE* f = std::fopen(part, "wb");
+        if (f == nullptr) {
+            rt64_trace_fail("[pipeline cache] open .part failed");
+            return;
+        }
+        const size_t written = std::fwrite(data.data(), 1, dataSize, f);
+        std::fclose(f);
+        if (written != dataSize) {
+            rt64_trace_fail("[pipeline cache] short write %zu/%zu", written, dataSize);
+            return;
+        }
+        // Atomic publish: write .part fully, then rename over the real file.
+        if (std::rename(part, "/data/pokestadium/pipelines.bin") != 0) {
+            rt64_trace_fail("[pipeline cache] rename failed");
+            return;
+        }
+        rt64_trace_fail("[pipeline cache] saved %zu bytes", dataSize);
+    }
+
+    void VulkanDevice::pipelineCacheStart() {
+        pipelineCacheStop.store(false, std::memory_order_relaxed);
+        pipelineCacheThread = std::thread([this]() {
+            uint64_t lastSaved = 0;
+            while (!pipelineCacheStop.load(std::memory_order_relaxed)) {
+                // ~20 s, checking the stop flag every 100 ms so release() joins fast.
+                for (int i = 0; i < 200 && !pipelineCacheStop.load(std::memory_order_relaxed); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (pipelineCacheStop.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                const uint64_t now = pipelineCacheCreates.load(std::memory_order_relaxed);
+                if (now != lastSaved) {
+                    lastSaved = now;
+                    savePipelineCache();
+                }
+            }
+        });
+    }
+
+    void VulkanDevice::pipelineCacheStopAndSave() {
+        pipelineCacheStop.store(true, std::memory_order_relaxed);
+        if (pipelineCacheThread.joinable()) {
+            pipelineCacheThread.join();
+        }
+        if (pipelineCache != VK_NULL_HANDLE) {
+            savePipelineCache();  // final state
+            vkDestroyPipelineCache(vk, pipelineCache, nullptr);
+            pipelineCache = VK_NULL_HANDLE;
+        }
+    }
+#endif
+
     void VulkanDevice::release() {
+#if defined(__ORBIS__)
+        pipelineCacheStopAndSave();
+#endif
         if (allocator != VK_NULL_HANDLE) {
             vmaDestroyAllocator(allocator);
             allocator = VK_NULL_HANDLE;

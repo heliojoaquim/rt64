@@ -11,6 +11,12 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__ORBIS__)
+// PS4 pipeline cache (T2): a background saver thread + its control flags.
+#include <atomic>
+#include <thread>
+#endif
+
 #if defined(_WIN64)
 #define VK_USE_PLATFORM_WIN32_KHR
 #elif defined(__ANDROID__)
@@ -379,6 +385,20 @@ namespace RT64 {
         VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipelineProperties = {};
         VkPhysicalDeviceSampleLocationsPropertiesEXT sampleLocationProperties = {};
         bool loadStoreOpNoneSupported = false;
+
+#if defined(__ORBIS__)
+        // T2 (pipeline cache): a device-level VkPipelineCache loaded from
+        // /data/pokestadium/pipelines.bin, fed to every vkCreate*Pipelines, and
+        // periodically persisted (20 s) by pipelineCacheThread when the create
+        // counter changed. Orbis-only; the desktop device is untouched.
+        VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+        std::atomic<uint64_t> pipelineCacheCreates{0};
+        std::thread pipelineCacheThread;
+        std::atomic<bool> pipelineCacheStop{false};
+        void pipelineCacheStart();
+        void pipelineCacheStopAndSave();
+        void savePipelineCache();
+#endif
 
         VulkanDevice(VulkanInterface *renderInterface);
         ~VulkanDevice() override;

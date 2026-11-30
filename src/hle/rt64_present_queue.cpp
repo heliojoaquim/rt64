@@ -9,6 +9,19 @@
 
 #include "rt64_workload_queue.h"
 
+#if defined(__ORBIS__)
+#include <atomic>
+#include <cstdint>
+// T1: count real presented frames (swapChain->present calls) so the runtime's
+// 5 s [perf] line can report present_fps. Read by scheduler_tick via the getter.
+namespace RT64 {
+    std::atomic<uint64_t> g_rt64_present_count{0};
+}
+extern "C" uint64_t rt64_present_count(void) {
+    return RT64::g_rt64_present_count.load(std::memory_order_relaxed);
+}
+#endif
+
 namespace RT64 {
     // PresentQueue
 
@@ -438,6 +451,11 @@ namespace RT64 {
                 RenderCommandSemaphore *waitSemaphore = drawSemaphore.get();
                 presentTimestamp = Timer::current();
                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
+#if defined(__ORBIS__)
+                // T1: count the presented image (interpolation may present >1 per
+                // threadPresent, so this counts actual swaps — the true fps).
+                g_rt64_present_count.fetch_add(1, std::memory_order_relaxed);
+#endif
                 presentProfiler.logAndRestart();
             }
         }
