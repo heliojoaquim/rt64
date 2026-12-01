@@ -2092,7 +2092,9 @@ namespace RT64 {
         }
 #   elif defined(__ORBIS__)
         // No window system: the surface is headless and RADV's WSI owns the
-        // VideoOut scan-out from here on.
+        // VideoOut scan-out from here on (proven on hardware in Phase 5.3C:
+        // the triangle reached the TV through this path; RADV's WSI keeps the
+        // submitDone handshake fresh and flips at 60x/s on its own).
         VkHeadlessSurfaceCreateInfoEXT surfaceCreateInfo = {};
         surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
 
@@ -3972,7 +3974,20 @@ namespace RT64 {
         capabilities.sampleLocations = sampleLocationsSupported;
         capabilities.descriptorIndexing = descriptorIndexing;
         capabilities.scalarBlockLayout = scalarBlockLayout;
+#if defined(__ORBIS__)
+        // FPS fix (3-8 FPS → 30 FPS): this RADV build advertises VK_KHR_present_id/
+        // present_wait, but its custom VideoOut WSI never signals the present IDs.
+        // PresentQueue::threadLoop then calls swapChain->wait() every frame, and
+        // vkWaitForPresentKHR stalls for its full 100 ms timeout on an ID that never
+        // completes — a hard ~10 FPS ceiling while RADV keeps re-flipping the last
+        // image at 60x/s (TV fluid, game crawling). DetectPresentWait already has a
+        // platform precedent for disabling this (NVIDIA multi-monitor on Windows).
+        // With presentWait false: no wait() stall, and present() stops attaching
+        // VK_KHR_present_id structures the WSI would never honor.
+        capabilities.presentWait = false;
+#else
         capabilities.presentWait = presentWait;
+#endif
         capabilities.displayTiming = supportedOptionalExtensions.find(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) != supportedOptionalExtensions.end();
         capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
         capabilities.preferHDR = memoryHeapSize > (512 * 1024 * 1024);
