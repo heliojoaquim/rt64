@@ -4,7 +4,9 @@
 
 #include "rt64_state.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cinttypes>
 #include <cstdlib>
 
@@ -29,6 +31,29 @@
 #define MI_INTR_SP          0x00000001
 
 namespace RT64 {
+    // ── fullSync sub-stage probe (FPS investigation) ──────────────────────
+    // The interpreter's per-opcode histogram showed G_RDPFULLSYNC (0xE9)
+    // eating ~95% of every display list, but State::fullSync() bundles very
+    // different costs: CPU draw-call flushing, framebuffer-pair submission,
+    // tile validation/upload and — the expensive suspects — the GPU render
+    // plus the framebuffer readback to RDRAM. These buckets split that time
+    // so the perf reporter can name the stage that actually blocks. Relaxed
+    // atomics: the game thread writes, the reporter thread reads deltas.
+    namespace fs_probe {
+        enum Bucket {
+            FS_FLUSH = 0,     // State::flush(): close the draw call
+            FS_SUBMIT,        // submitFramebufferPair, tile validation, draw-data uploads
+            FS_PIPELINE,      // waitForPipelineCreation (ubershader pipeline)
+            FS_TILES,         // fullSyncFramebufferPairTiles (validation/upload)
+            FS_RENDER,        // renderAndSynchronize: GPU render + RDRAM readback
+            FS_UPLOADS,       // non-renderToRAM path: uploader/worker waits
+            FS_OTHER,         // evict/hashTracking/advanceFramebufferRenderer/updateScreen
+            FS_TOTAL,         // whole fullSync call
+            FS_BUCKET_COUNT
+        };
+        static std::atomic<uint64_t> g_ns[FS_BUCKET_COUNT];
+    }
+
     const float ShiftScaleMap[] = {
         1.0f,
         1.0f / 2.0f,
@@ -744,7 +769,21 @@ namespace RT64 {
     }
     
     void State::fullSync() {
+        // Sub-stage timing (see fs_probe above). fs_add() closes the span that
+        // started at fs_mark and accumulates it into the given bucket.
+        const auto fs_t0 = std::chrono::steady_clock::now();
+        auto fs_mark = fs_t0;
+        auto fs_add = [&fs_mark](fs_probe::Bucket b) {
+            const auto now = std::chrono::steady_clock::now();
+            fs_probe::g_ns[b].fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - fs_mark).count()),
+                std::memory_order_relaxed);
+            fs_mark = now;
+        };
+
         flush();
+        fs_add(fs_probe::FS_FLUSH);
+
         submitFramebufferPair(FramebufferPair::FlushReason::ProcessDisplayListsEnd);
 
         // Append any framebuffer operations to the end of the last framebuffer pair.
@@ -1088,6 +1127,8 @@ namespace RT64 {
             { workload.drawData.worldTransforms.data(), workload.drawRanges.worldTransforms, sizeof(interop::float4x4), RenderBufferFlag::STORAGE, { }, &workload.drawBuffers.worldTransformsBuffer},
         });
 
+        fs_add(fs_probe::FS_SUBMIT);
+
         if (renderToRDRAM) {
             // Run RSP processor.
             RSPProcessor::ProcessParams rspParams;
@@ -1109,6 +1150,7 @@ namespace RT64 {
         // Make sure pipelines for the ubershader have been created before rendering. This condition is executed regardless
         // of whether rendering to RAM is active so the workload queue is guaranteed to have the pipelines ready as well.
         ext.rasterShaderCache->shaderUber->waitForPipelineCreation();
+        fs_add(fs_probe::FS_PIPELINE);
 
         if (renderToRDRAM) {
             const hlslpp::float2 resolutionScale(1.0f, 1.0f);
@@ -1508,7 +1550,9 @@ namespace RT64 {
                 }
 
                 if (fbPair.syncRequired) {
+                    fs_add(fs_probe::FS_TILES);
                     renderAndSynchronize(f);
+                    fs_add(fs_probe::FS_RENDER);
                     renderSetup();
                 }
 
@@ -1516,7 +1560,9 @@ namespace RT64 {
             }
 
             // Render any remaining batches of framebuffers.
+            fs_add(fs_probe::FS_TILES);
             renderAndSynchronize(workload.fbPairCount);
+            fs_add(fs_probe::FS_RENDER);
         }
         else {
             // Process all tiles.
@@ -1538,6 +1584,7 @@ namespace RT64 {
             ext.framebufferGraphicsWorker->execute();
             ext.framebufferGraphicsWorker->wait();
             ext.textureCache->waitForGPUUploads();
+            fs_add(fs_probe::FS_UPLOADS);
         }
 
         // Evict from the texture cache that are too old and should no longer be maintained.
@@ -1769,6 +1816,12 @@ namespace RT64 {
                 }
             }
         }
+
+        fs_add(fs_probe::FS_OTHER);
+        fs_probe::g_ns[fs_probe::FS_TOTAL].fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - fs_t0).count()),
+            std::memory_order_relaxed);
 
         // Reset the next workload.
         workloadCursor = ext.workloadQueue->writeCursor;
@@ -2790,3 +2843,16 @@ namespace RT64 {
         }
     }
 };
+
+// fullSync sub-stage snapshot: fills out[FS_BUCKET_COUNT] with accumulated
+// nanoseconds per bucket (see RT64::fs_probe). The caller keeps the previous
+// snapshot and uses deltas per window, so there is no reset race with the
+// game thread.
+extern "C" void rt64_fs_snapshot(uint64_t* out) {
+    if (out == nullptr) {
+        return;
+    }
+    for (int i = 0; i < RT64::fs_probe::FS_BUCKET_COUNT; i++) {
+        out[i] = RT64::fs_probe::g_ns[i].load(std::memory_order_relaxed);
+    }
+}
