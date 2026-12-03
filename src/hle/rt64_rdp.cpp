@@ -31,6 +31,13 @@
 #endif
 
 namespace RT64 {
+    // Diagnostic: 8-byte words the TMEM load emulation actually copies. The
+    // perf reporter divides this by the load count; a huge words/load ratio
+    // with a huge per-load time means a load op is walking an underflowed
+    // rowCount/wordsPerRow (the TMEM address wraps, so the loop never faults).
+    static std::atomic<uint64_t> g_tmemWordsCopied{0};
+    static std::atomic<uint64_t> g_tmemWordsMax{0};      // largest single load op (words)
+    static std::atomic<uint64_t> g_tmemHugeLoads{0};     // load ops above 64K words
     // RDP
     static uint8_t getCommandLength(uint32_t commandId) {
         if (commandId == (G_TEXRECT & 0x3F) || commandId == (G_TEXRECTFLIP & 0x3F)) {
@@ -441,6 +448,17 @@ namespace RT64 {
         uint32_t tmemStride, uint32_t wordsPerRow, uint32_t rowCount, uint32_t dxtIncrement = 0)
     {
         assert((!BLOCK || (rowCount == 1)) && "Load block must behave as if it only loads one row of data.");
+        {
+            const uint64_t words = uint64_t(wordsPerRow) * uint64_t(rowCount);
+            g_tmemWordsCopied.fetch_add(words, std::memory_order_relaxed);
+            if (words > 65536ull) {
+                g_tmemHugeLoads.fetch_add(1, std::memory_order_relaxed);
+            }
+            uint64_t prev = g_tmemWordsMax.load(std::memory_order_relaxed);
+            while ((words > prev) &&
+                   !g_tmemWordsMax.compare_exchange_weak(prev, words, std::memory_order_relaxed)) {
+            }
+        }
         
         const uint32_t DXTSwap = 0x800;
         uint32_t textureAddress, tmemAddress, wordCount, tmemMask, tmemAdvance;
@@ -1407,3 +1425,17 @@ namespace RT64 {
         }
     }
 };
+
+// TMEM load-emulation volume (see g_tmemWordsCopied). The reporter keeps the
+// previous value and reports the delta per window.
+extern "C" uint64_t rt64_tmem_words_copied(void) {
+    return RT64::g_tmemWordsCopied.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t rt64_tmem_words_max(void) {
+    return RT64::g_tmemWordsMax.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t rt64_tmem_huge_loads(void) {
+    return RT64::g_tmemHugeLoads.load(std::memory_order_relaxed);
+}
