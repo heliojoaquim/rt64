@@ -38,6 +38,7 @@ namespace RT64 {
     static std::atomic<uint64_t> g_tmemWordsCopied{0};
     static std::atomic<uint64_t> g_tmemWordsMax{0};      // largest single load op (words)
     static std::atomic<uint64_t> g_tmemHugeLoads{0};     // load ops above 64K words
+    static std::atomic<uint64_t> g_tmemDxtAdvances{0};   // row advances the DXT loop would have made
     // RDP
     static uint8_t getCommandLength(uint32_t commandId) {
         if (commandId == (G_TEXRECT & 0x3F) || commandId == (G_TEXRECTFLIP & 0x3F)) {
@@ -481,13 +482,29 @@ namespace RT64 {
 
         uint32_t tmemXorMask = 0x0;
         uint32_t dxtCounter = 0x0;
+        [[maybe_unused]] uint64_t dxtAdvancesTotal = 0;
         auto loadWordStep = [&]() {
             if constexpr (BLOCK) {
                 dxtCounter += dxtIncrement;
-                while (dxtCounter >= DXTSwap) {
-                    tmemAddress = (tmemAddress + tmemStride) & tmemMask;
-                    dxtCounter -= DXTSwap;
-                    tmemXorMask ^= 0x4;
+                // The RDP advances the TMEM row once per DXTSwap worth of
+                // texels. This used to be a `while` loop that subtracted
+                // DXTSwap per iteration, which is O(dxtIncrement / DXTSwap)
+                // per word — a single LoadBlock with a large `lrt` (Stadium
+                // emits them) turned into hundreds of thousands of iterations
+                // per word and tens of milliseconds per load. The arithmetic
+                // form is exactly equivalent: the row advance is linear in
+                // `advances`, the mask is a power-of-two minus one (so masking
+                // once after the sum equals masking per step), and the XOR
+                // flips once per advance (so only the parity matters).
+                if (dxtCounter >= DXTSwap) {
+                    const uint32_t advances = dxtCounter / DXTSwap;
+                    dxtCounter -= advances * DXTSwap;
+                    tmemAddress = static_cast<uint32_t>(
+                        (uint64_t(tmemAddress) + uint64_t(advances) * tmemStride) & tmemMask);
+                    if (advances & 1u) {
+                        tmemXorMask ^= 0x4;
+                    }
+                    dxtAdvancesTotal += advances;
                 }
             }
 
@@ -515,6 +532,12 @@ namespace RT64 {
 
             loadRowStep();
             rowCount--;
+        }
+
+        if constexpr (BLOCK) {
+            if (dxtAdvancesTotal != 0) {
+                g_tmemDxtAdvances.fetch_add(dxtAdvancesTotal, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1438,4 +1461,8 @@ extern "C" uint64_t rt64_tmem_words_max(void) {
 
 extern "C" uint64_t rt64_tmem_huge_loads(void) {
     return RT64::g_tmemHugeLoads.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t rt64_tmem_dxt_advances(void) {
+    return RT64::g_tmemDxtAdvances.load(std::memory_order_relaxed);
 }
