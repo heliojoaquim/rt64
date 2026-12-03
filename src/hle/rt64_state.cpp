@@ -49,9 +49,29 @@ namespace RT64 {
             FS_UPLOADS,       // non-renderToRAM path: uploader/worker waits
             FS_OTHER,         // evict/hashTracking/advanceFramebufferRenderer/updateScreen
             FS_TOTAL,         // whole fullSync call
+            // Fine split of the FS_TILES span (fullSyncFramebufferPairTiles).
+            FS_T_LOAD,        // rdp->loadXOperation: RDRAM -> TMEM emulation copy
+            FS_T_UPLOAD,      // textureManager.uploadX: TMEM hash + cache lookup/queue
+            FS_SETUP,         // renderSetup(): command list begin + resetFramebuffers
             FS_BUCKET_COUNT
         };
         static std::atomic<uint64_t> g_ns[FS_BUCKET_COUNT];
+        static std::atomic<uint64_t> g_load_count{0};
+        static std::atomic<uint64_t> g_upload_count{0};
+
+        // Accumulates a span on destruction, so early returns in the timed
+        // lambdas are still accounted for.
+        struct ScopeTimer {
+            Bucket bucket;
+            std::chrono::steady_clock::time_point t0;
+            explicit ScopeTimer(Bucket b) : bucket(b), t0(std::chrono::steady_clock::now()) { }
+            ~ScopeTimer() {
+                const auto now = std::chrono::steady_clock::now();
+                g_ns[bucket].fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count()),
+                    std::memory_order_relaxed);
+            }
+        };
     }
 
     const float ShiftScaleMap[] = {
@@ -649,6 +669,8 @@ namespace RT64 {
 
     void State::fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor) {
         auto loadOperation = [&](uint32_t loadOpIndex) {
+            fs_probe::ScopeTimer _fsT(fs_probe::FS_T_LOAD);
+            fs_probe::g_load_count.fetch_add(1, std::memory_order_relaxed);
             const auto &loadOp = workload.drawData.loadOperations[loadOpIndex];
 
             // For emulating how Rice hashes textures, we need information about the load operation that was performed in the particular TMEM address.
@@ -668,10 +690,12 @@ namespace RT64 {
         };
 
         auto uploadTile = [&](uint32_t rdpTileIndex, FramebufferPair &fbPair, const DrawCall &drawCall) {
+            fs_probe::ScopeTimer _fsT(fs_probe::FS_T_UPLOAD);
             auto &callTile = workload.drawData.callTiles[rdpTileIndex];
             if (!callTile.valid) {
                 return;
             }
+            fs_probe::g_upload_count.fetch_add(1, std::memory_order_relaxed);
 
             if (!callTile.tileCopyUsed) {
                 if (callTile.tmemHashOrID != 0) {
@@ -1232,6 +1256,7 @@ namespace RT64 {
 
             uint32_t framebufferIndex = 0;
             auto renderSetup = [&]() {
+                fs_probe::ScopeTimer _fsT(fs_probe::FS_SETUP);
                 scratchFbChangePool.reset();
                 ext.framebufferGraphicsWorker->commandList->begin();
                 framebufferManager.resetOperations();
@@ -2854,5 +2879,15 @@ extern "C" void rt64_fs_snapshot(uint64_t* out) {
     }
     for (int i = 0; i < RT64::fs_probe::FS_BUCKET_COUNT; i++) {
         out[i] = RT64::fs_probe::g_ns[i].load(std::memory_order_relaxed);
+    }
+}
+
+// Counters for the tile-path fine split (load operations vs tile uploads).
+extern "C" void rt64_fs_counts_snapshot(uint64_t* load_out, uint64_t* upload_out) {
+    if (load_out != nullptr) {
+        *load_out = RT64::fs_probe::g_load_count.load(std::memory_order_relaxed);
+    }
+    if (upload_out != nullptr) {
+        *upload_out = RT64::fs_probe::g_upload_count.load(std::memory_order_relaxed);
     }
 }
