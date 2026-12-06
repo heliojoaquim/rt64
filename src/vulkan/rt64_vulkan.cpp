@@ -4144,6 +4144,10 @@ namespace RT64 {
         release();
     }
 
+    void* VulkanDevice::get_native_device() const {
+        return static_cast<void*>(vk);
+    }
+
     std::unique_ptr<RenderDescriptorSet> VulkanDevice::createDescriptorSet(const RenderDescriptorSetDesc &desc) {
         return std::make_unique<VulkanDescriptorSet>(this, desc);
     }

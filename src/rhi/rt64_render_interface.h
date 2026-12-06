@@ -226,6 +226,9 @@ namespace RT64 {
         virtual RenderSampleCounts getSampleCountsSupported(RenderFormat format) const = 0;
         virtual bool beginCapture() = 0;
         virtual bool endCapture() = 0;
+
+        // Native device handle (Vulkan: VkDevice). Overlay/screenshot use.
+        virtual void* get_native_device() const { return nullptr; }
     };
 
     struct RenderInterface {
