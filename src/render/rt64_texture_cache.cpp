@@ -20,6 +20,32 @@
 
 #include "rt64_texture_cache.h"
 
+#if defined(__ORBIS__)
+#include <chrono>
+#include <sys/resource.h>
+
+// Same dual-channel trace as rt64_vulkan.cpp / rt64_workload_queue.cpp.
+extern "C" void rt64_trace_line(const char* fmt, ...);
+
+namespace {
+    inline uint64_t tc_wall_ns() {
+        using namespace std::chrono;
+        return (uint64_t)duration_cast<nanoseconds>(
+            steady_clock::now().time_since_epoch()).count();
+    }
+
+    // getrusage(RUSAGE_THREAD): the source the boot [clocktest] probe validates.
+    inline uint64_t tc_cpu_ns() {
+        struct rusage ru;
+        if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+            return ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000ull +
+                   ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000ull;
+        }
+        return 0;
+    }
+}
+#endif
+
 #define ONLY_USE_LOW_MIP_CACHE 0
 
 namespace RT64 {
@@ -1038,6 +1064,11 @@ namespace RT64 {
             }
 
             if (!queueCopy.empty() || !resolvedPathQueueCopy.empty() || !afterDecodeBarriers.empty()) {
+#if defined(__ORBIS__)
+                // Passo 2b: texture upload batch timing (copy worker + direct worker).
+                const uint64_t tc_batch_wall0 = tc_wall_ns();
+                const uint64_t tc_batch_cpu0 = tc_cpu_ns();
+#endif
                 // Create new upload buffers and descriptor heaps to fill out the required size.
                 const size_t queueSize = queueCopy.size();
                 const uint64_t TMEMSize = 0x1000;
@@ -1177,10 +1208,29 @@ namespace RT64 {
                 // Execute the copy worker and signal a semaphore so it synchronizes with the direct worker afterwards.
                 const RenderCommandList *copyCommandList = copyWorker->commandList.get();
                 RenderCommandSemaphore *syncSemaphore = copyToDirectSemaphore.get();
+#if defined(__ORBIS__)
+                const uint64_t tc_copy_end = tc_wall_ns();
+#endif
                 copyWorker->commandList->end();
                 copyWorker->commandQueue->executeCommandLists(&copyCommandList, 1, nullptr, 0, &syncSemaphore, 1);
-                
+#if defined(__ORBIS__)
+                {
+                    const uint64_t tc_copy_submit = tc_wall_ns();
+                    const uint64_t tc_copy_cpu = tc_cpu_ns();
+                    rt64_trace_line("[wkr] name=Texture Copy begin_end=%.2fms submit=%.2fms "
+                                    "wall=%.2fms cpu=%.2fms",
+                                    (double)(tc_copy_end - tc_batch_wall0) / 1e6,
+                                    (double)(tc_copy_submit - tc_copy_end) / 1e6,
+                                    (double)(tc_copy_submit - tc_batch_wall0) / 1e6,
+                                    (double)(tc_copy_cpu - tc_batch_cpu0) / 1e6);
+                }
+#endif
+
                 // Decode all textures using the direct worker and transition all textures to their final layouts.
+#if defined(__ORBIS__)
+                const uint64_t tc_direct_wall0 = tc_wall_ns();
+                const uint64_t tc_direct_cpu0 = tc_cpu_ns();
+#endif
                 directWorker->commandList->begin();
                 directWorker->commandList->barriers(RenderBarrierStage::GRAPHICS_AND_COMPUTE, beforeDecodeBarriers);
 
@@ -1227,9 +1277,28 @@ namespace RT64 {
 
                 // Execute the direct worker but make it wait for the copy worker to finish first.
                 const RenderCommandList *directCommandList = directWorker->commandList.get();
+#if defined(__ORBIS__)
+                const uint64_t tc_direct_end = tc_wall_ns();
+#endif
                 directWorker->commandList->end();
                 directWorker->commandQueue->executeCommandLists(&directCommandList, 1, &syncSemaphore, 1, nullptr, 0, directWorker->commandFence.get());
+#if defined(__ORBIS__)
+                const uint64_t tc_direct_submit = tc_wall_ns();
+#endif
                 directWorker->wait();
+#if defined(__ORBIS__)
+                {
+                    const uint64_t tc_direct_done = tc_wall_ns();
+                    const uint64_t tc_direct_cpu = tc_cpu_ns();
+                    rt64_trace_line("[wkr] name=Texture Direct begin_end=%.2fms submit=%.2fms "
+                                    "wait=%.2fms wall=%.2fms cpu=%.2fms",
+                                    (double)(tc_direct_end - tc_direct_wall0) / 1e6,
+                                    (double)(tc_direct_submit - tc_direct_end) / 1e6,
+                                    (double)(tc_direct_done - tc_direct_submit) / 1e6,
+                                    (double)(tc_direct_done - tc_direct_wall0) / 1e6,
+                                    (double)(tc_direct_cpu - tc_direct_cpu0) / 1e6);
+                }
+#endif
 
                 // Delete all the resources used during the upload of replacements.
                 replacementUploadResources.clear();

@@ -16,6 +16,14 @@
 // Non-static trace entry defined in rt64_vulkan.cpp (dual channel: gate_log +
 // psr_boot_trace.log).
 extern "C" void rt64_trace_line(const char* fmt, ...);
+// Passo 2e: draws / render passes / descriptor pools, counted in rt64_vulkan.cpp.
+extern "C" void psr_frame_stats_get(uint64_t* draws, uint64_t* passes,
+                                    uint64_t* pools_created, uint64_t* pools_destroyed);
+// Freeze diagnosis: vkCreateGraphicsPipelines cumulative counters, also in
+// rt64_vulkan.cpp. Read as deltas per workload to attribute pipeline-creation
+// stalls to the frame being processed.
+extern "C" void psr_pipeline_stats_get(uint64_t* total, uint64_t* total_ms,
+                                       uint64_t* slow_count, uint64_t* slow_ms);
 
 namespace {
     inline uint64_t rt64frame_now_us() {
@@ -987,6 +995,13 @@ namespace RT64 {
                 rt64_trace_line("[rt64frame] rsp=%.2fms fbsetup=%.2fms record=%.2fms submit=%.2fms gpu=%.2fms (avg of %u frames)",
                                 rsp / 1000.0 / n, fb / 1000.0 / n, rec / 1000.0 / n,
                                 sub / 1000.0 / n, gpu / 1000.0 / n, g_rt64frame_count);
+                // Passo 2e: draws / render passes / descriptor pools per frame.
+                uint64_t fs_draws = 0, fs_passes = 0, fs_pools_c = 0, fs_pools_d = 0;
+                psr_frame_stats_get(&fs_draws, &fs_passes, &fs_pools_c, &fs_pools_d);
+                rt64_trace_line("[framestats] draws/frame=%.1f passes/frame=%.1f "
+                                "pools_created/frame=%.1f pools_destroyed/frame=%.1f",
+                                (double)fs_draws / n, (double)fs_passes / n,
+                                (double)fs_pools_c / n, (double)fs_pools_d / n);
                 g_rt64frame_count = 0;
             }
         }
@@ -1044,6 +1059,15 @@ namespace RT64 {
                 std::unique_lock<std::mutex> threadLock(threadMutex);
                 Workload &workload = workloads[processCursor];
                 ext.presentQueue->waitForPresentId(workload.presentId);
+
+                // ── Freeze diagnosis: workload timing + pipeline-creation delta ──
+                // The graphics thread of the game blocks in send_dl until this
+                // workload finishes processing. A slow workload (~1.8 s) freezes
+                // the game. Capture pipeline-creation stats BEFORE so the delta
+                // attributes pipeline creations to this workload.
+                const auto wl_start = std::chrono::steady_clock::now();
+                uint64_t wl_pipe_total0 = 0, wl_pipe_ms0 = 0, wl_pipe_slow0 = 0, wl_pipe_slowms0 = 0;
+                psr_pipeline_stats_get(&wl_pipe_total0, &wl_pipe_ms0, &wl_pipe_slow0, &wl_pipe_slowms0);
 
                 if (!threadsRunning) {
                     continue;
@@ -1304,6 +1328,43 @@ namespace RT64 {
 
                 if (!workload.paused) {
                     threadAdvanceBarrier();
+                }
+
+                // ── Freeze diagnosis: report slow workloads with pipeline delta ──
+                {
+                    const auto wl_end = std::chrono::steady_clock::now();
+                    const long long wl_total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        wl_end - wl_start).count();
+                    uint64_t wl_pipe_total1 = 0, wl_pipe_ms1 = 0, wl_pipe_slow1 = 0, wl_pipe_slowms1 = 0;
+                    psr_pipeline_stats_get(&wl_pipe_total1, &wl_pipe_ms1, &wl_pipe_slow1, &wl_pipe_slowms1);
+                    const uint64_t pipe_created = wl_pipe_total1 - wl_pipe_total0;
+                    const uint64_t pipe_created_ms = wl_pipe_ms1 - wl_pipe_ms0;
+                    const uint64_t pipe_slow = wl_pipe_slow1 - wl_pipe_slow0;
+                    const uint64_t pipe_slow_ms = wl_pipe_slowms1 - wl_pipe_slowms0;
+                    if (wl_total_ms > 100) {
+                        // > 500 ms: ALWAYS logged (freeze candidate).
+                        // 100-500 ms: rate-limited.
+                        static std::atomic<uint32_t> wl_slow_log_n{0};
+                        if (wl_total_ms > 500) {
+                            rt64_trace_line("[workload] SLOW total=%lldms pipe_created=%llu "
+                                            "pipe_ms=%llu pipe_slow=%llu pipe_slow_ms=%llu",
+                                            wl_total_ms,
+                                            (unsigned long long)pipe_created,
+                                            (unsigned long long)pipe_created_ms,
+                                            (unsigned long long)pipe_slow,
+                                            (unsigned long long)pipe_slow_ms);
+                        } else {
+                            const uint32_t wn = wl_slow_log_n.fetch_add(1, std::memory_order_relaxed);
+                            if (wn < 8 || (wn & 15) == 0) {
+                                rt64_trace_line("[workload] total=%lldms pipe_created=%llu "
+                                                "pipe_ms=%llu (count=%u)",
+                                                wl_total_ms,
+                                                (unsigned long long)pipe_created,
+                                                (unsigned long long)pipe_created_ms,
+                                                (unsigned)(wn + 1));
+                            }
+                        }
+                    }
                 }
 
                 processCursor = -1;

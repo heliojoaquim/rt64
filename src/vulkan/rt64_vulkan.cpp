@@ -26,6 +26,7 @@
 #   include <vector>       // pipeline cache blob
 #   include <chrono>       // pipeline cache saver thread cadence
 #   include <cerrno>       // errno for the load diagnostics
+#   include <atomic>       // Passo 2e per-frame counters
 #endif
 
 #if DLSS_ENABLED
@@ -87,6 +88,40 @@ namespace RT64 {
         va_start(ap, fmt);
         rt64_trace_emit_v(fmt, ap);
         va_end(ap);
+    }
+
+    // ── Passo 2e: per-frame counts ─────────────────────────────────────────
+    // draws / render passes / descriptor pools created+destroyed, read and
+    // reset by the workload queue every 60 frames. Relaxed atomics: the
+    // counters are statistical, and every increment happens on a command
+    // recording thread that the workload thread waits on anyway.
+    static std::atomic<uint64_t> g_psr_draw_calls{0};
+    // ── Freeze diagnosis: vkCreateGraphicsPipelines stats ──────────────────
+    // Cumulative counters (NOT reset by the reader): total creations, total
+    // creation time, and the slow subset (> 100 ms). The workload loop reads
+    // the deltas per workload to attribute pipeline-creation stalls to frames.
+    static std::atomic<uint64_t> g_psr_pipeline_creates{0};
+    static std::atomic<uint64_t> g_psr_pipeline_create_ms{0};
+    static std::atomic<uint64_t> g_psr_pipeline_creates_slow{0};
+    static std::atomic<uint64_t> g_psr_pipeline_create_slow_ms{0};
+
+    extern "C" void psr_pipeline_stats_get(uint64_t* total, uint64_t* total_ms,
+                                           uint64_t* slow_count, uint64_t* slow_ms) {
+        if (total) *total = g_psr_pipeline_creates.load(std::memory_order_relaxed);
+        if (total_ms) *total_ms = g_psr_pipeline_create_ms.load(std::memory_order_relaxed);
+        if (slow_count) *slow_count = g_psr_pipeline_creates_slow.load(std::memory_order_relaxed);
+        if (slow_ms) *slow_ms = g_psr_pipeline_create_slow_ms.load(std::memory_order_relaxed);
+    }
+    static std::atomic<uint64_t> g_psr_render_passes{0};
+    static std::atomic<uint64_t> g_psr_pools_created{0};
+    static std::atomic<uint64_t> g_psr_pools_destroyed{0};
+
+    extern "C" void psr_frame_stats_get(uint64_t* draws, uint64_t* passes,
+                                        uint64_t* pools_created, uint64_t* pools_destroyed) {
+        *draws = g_psr_draw_calls.exchange(0, std::memory_order_relaxed);
+        *passes = g_psr_render_passes.exchange(0, std::memory_order_relaxed);
+        *pools_created = g_psr_pools_created.exchange(0, std::memory_order_relaxed);
+        *pools_destroyed = g_psr_pools_destroyed.exchange(0, std::memory_order_relaxed);
     }
 
     // T1(c): one-time proof that the pipeline creation uses the SAME loaded cache.
@@ -1609,7 +1644,15 @@ namespace RT64 {
         pipelineInfo.renderPass = renderPass;
 
 #if defined(__ORBIS__)
+        // ── Freeze diagnosis: time this vkCreateGraphicsPipelines call ──────
+        // A faint-freeze of ~1.8 s correlates with the graphics thread stalling
+        // inside send_dl. Pipeline creation (driver-side shader compilation +
+        // link) is the classic multi-second stall. Count and accumulate the
+        // duration here so the workload loop can report the delta per frame.
+        const auto pipe_create_start = std::chrono::steady_clock::now();
         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+        const auto pipe_create_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - pipe_create_start).count();
 #else
         VkResult res = vkCreateGraphicsPipelines(device->vk, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &vk);
 #endif
@@ -1619,6 +1662,27 @@ namespace RT64 {
         }
 #if defined(__ORBIS__)
         device->pipelineCacheCreates.fetch_add(1, std::memory_order_relaxed);
+        // Global stats for the workload loop (delta per workload).
+        g_psr_pipeline_creates.fetch_add(1, std::memory_order_relaxed);
+        g_psr_pipeline_create_ms.fetch_add((uint64_t)pipe_create_ms, std::memory_order_relaxed);
+        if (pipe_create_ms > 100) {
+            g_psr_pipeline_creates_slow.fetch_add(1, std::memory_order_relaxed);
+            g_psr_pipeline_create_slow_ms.fetch_add((uint64_t)pipe_create_ms, std::memory_order_relaxed);
+        }
+        if (pipe_create_ms > 500) {
+            // ALWAYS logged: a >500 ms pipeline creation is a freeze candidate.
+            rt64_trace_fail("[pipeline-create] SLOW vkCreateGraphicsPipelines "
+                            "%lldms (res=0x%X cache=%p)",
+                            (long long)pipe_create_ms, (unsigned)res,
+                            (void*)device->pipelineCache);
+        } else if (pipe_create_ms > 100) {
+            static std::atomic<uint32_t> pipe_slow_log_n{0};
+            const uint32_t pn = pipe_slow_log_n.fetch_add(1, std::memory_order_relaxed);
+            if (pn < 8 || (pn & 15) == 0) {
+                rt64_trace_fail("[pipeline-create] %lldms (count=%u)",
+                                (long long)pipe_create_ms, (unsigned)(pn + 1));
+            }
+        }
         if (__atomic_exchange_n(&g_pipe_first_logged, 1, __ATOMIC_RELAXED) == 0) {
             rt64_trace_fail("[pipeline cache] first pipeline created WITH cache=%p (device cache)",
                             (void*)device->pipelineCache);
@@ -1900,6 +1964,9 @@ namespace RT64 {
 
     VulkanDescriptorSet::~VulkanDescriptorSet() {
         if (descriptorPool != VK_NULL_HANDLE) {
+#if defined(__ORBIS__)
+            g_psr_pools_destroyed.fetch_add(1, std::memory_order_relaxed);
+#endif
             vkDestroyDescriptorPool(device->vk, descriptorPool, nullptr);
         }
 
@@ -2021,6 +2088,9 @@ namespace RT64 {
 
         VkResult res = vkCreateDescriptorPool(device->vk, &poolInfo, nullptr, &descriptorPool);
         if (res == VK_SUCCESS) {
+#if defined(__ORBIS__)
+            g_psr_pools_created.fetch_add(1, std::memory_order_relaxed);
+#endif
             return descriptorPool;
         }
         else {
@@ -2847,12 +2917,18 @@ namespace RT64 {
     void VulkanCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
         checkActiveRenderPass();
 
+#if defined(__ORBIS__)
+        g_psr_draw_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
 
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
         checkActiveRenderPass();
 
+#if defined(__ORBIS__)
+        g_psr_draw_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
 
@@ -3365,6 +3441,9 @@ namespace RT64 {
             beginInfo.renderArea.extent.width = targetFramebuffer->width;
             beginInfo.renderArea.extent.height = targetFramebuffer->height;
             vkCmdBeginRenderPass(vk, &beginInfo, VkSubpassContents::VK_SUBPASS_CONTENTS_INLINE);
+#if defined(__ORBIS__)
+            g_psr_render_passes.fetch_add(1, std::memory_order_relaxed);
+#endif
             activeRenderPass = targetFramebuffer->renderPass;
         }
     }
@@ -4336,14 +4415,25 @@ namespace RT64 {
         if (vk == VK_NULL_HANDLE || pipelineCache == VK_NULL_HANDLE) {
             return;
         }
+        // ── Freeze diagnosis: measure EACH stage separately ─────────────────
+        // A [pipeline cache] save appeared 1 line before a 2034 ms freeze gap.
+        // Measure getData (size + fetch), fwrite, fclose (flush), rename and
+        // the total, so the exact slow stage is identified — do not presume
+        // the cost is in fwrite.
+        using clock = std::chrono::steady_clock;
+        const auto total_start = clock::now();
+
         size_t dataSize = 0;
+        auto t0 = clock::now();
         VkResult res = vkGetPipelineCacheData(vk, pipelineCache, &dataSize, nullptr);
+        auto t1 = clock::now();
         if (res != VK_SUCCESS || dataSize == 0) {
             rt64_trace_fail("[pipeline cache] getData size failed 0x%X", res);
             return;
         }
         std::vector<uint8_t> data(dataSize);
         res = vkGetPipelineCacheData(vk, pipelineCache, &dataSize, data.data());
+        auto t2 = clock::now();
         if (res != VK_SUCCESS) {
             rt64_trace_fail("[pipeline cache] getData failed 0x%X", res);
             return;
@@ -4351,22 +4441,44 @@ namespace RT64 {
         mkdir("/data/pokestadium", 0777);
         const char* part = "/data/pokestadium/pipelines.bin.part";
         FILE* f = std::fopen(part, "wb");
+        auto t3 = clock::now();
         if (f == nullptr) {
             rt64_trace_fail("[pipeline cache] open .part failed");
             return;
         }
         const size_t written = std::fwrite(data.data(), 1, dataSize, f);
+        auto t4 = clock::now();
         std::fclose(f);
+        auto t5 = clock::now();
         if (written != dataSize) {
             rt64_trace_fail("[pipeline cache] short write %zu/%zu", written, dataSize);
             return;
         }
         // Atomic publish: write .part fully, then rename over the real file.
-        if (std::rename(part, "/data/pokestadium/pipelines.bin") != 0) {
+        const int rename_rc = std::rename(part, "/data/pokestadium/pipelines.bin");
+        auto t6 = clock::now();
+        if (rename_rc != 0) {
             rt64_trace_fail("[pipeline cache] rename failed");
             return;
         }
-        rt64_trace_fail("[pipeline cache] saved %zu bytes", dataSize);
+
+        const auto ms = [](clock::time_point a, clock::time_point b) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+        };
+        const long long total_ms = ms(total_start, t6);
+        // Always report the total; report per-stage breakdown whenever the
+        // total exceeds 100 ms (diagnostic gate — a normal save is fast).
+        if (total_ms > 100) {
+            rt64_trace_fail("[pipeline cache] SLOW-SAVE total=%lldms size=%zu "
+                            "getDataSize=%lldms getData=%lldms fopen=%lldms "
+                            "fwrite=%lldms fclose=%lldms rename=%lldms",
+                            total_ms, dataSize,
+                            ms(t0, t1), ms(t1, t2), ms(t2, t3),
+                            ms(t3, t4), ms(t4, t5), ms(t5, t6));
+        } else {
+            rt64_trace_fail("[pipeline cache] saved %zu bytes (total=%lldms)",
+                            dataSize, total_ms);
+        }
     }
 
     void VulkanDevice::pipelineCacheStart() {

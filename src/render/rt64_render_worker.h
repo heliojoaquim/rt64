@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "rhi/rt64_render_interface.h"
 
 namespace RT64 {
@@ -24,6 +26,8 @@ namespace RT64 {
 
     struct RenderWorkerExecution {
         RenderWorker *worker;
+        uint64_t wallStartNs = 0;
+        uint64_t cpuStartNs = 0;
 
         RenderWorkerExecution(RenderWorker *worker);
         ~RenderWorkerExecution();
